@@ -457,16 +457,20 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         const isLastInGroup = belowItem?.kind !== "user_message";
         return (
           <UserMessage
+            agentId={agentId}
+            messageId={item.id}
             message={item.text}
             images={item.images}
             attachments={item.attachments}
             timestamp={item.timestamp.getTime()}
+            capabilities={agent.capabilities}
+            client={client}
             isFirstInGroup={isFirstInGroup}
             isLastInGroup={isLastInGroup}
           />
         );
       },
-      [streamRenderStrategy],
+      [agent.capabilities, agentId, client, streamRenderStrategy],
     );
 
     const renderAssistantMessageItem = useCallback(
