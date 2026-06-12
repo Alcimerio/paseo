@@ -484,6 +484,7 @@ function SidebarContent({
             cwd={workspaceRoot}
             hideHeaderRow={!isMobile}
             enabled={isOpen}
+            onOpenFile={onOpenFile}
           />
         )}
         {resolvedTab === "files" && (

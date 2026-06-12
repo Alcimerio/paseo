@@ -16,6 +16,7 @@ import {
   ActivityIndicator,
   Pressable,
   FlatList,
+  type GestureResponderEvent,
   type LayoutChangeEvent,
   type NativeSyntheticEvent,
   type NativeScrollEvent,
@@ -25,7 +26,7 @@ import {
   type ViewStyle,
   type TextStyle,
 } from "react-native";
-import { StyleSheet, useUnistyles } from "react-native-unistyles";
+import { StyleSheet, useUnistyles, withUnistyles } from "react-native-unistyles";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import {
   AlignJustify,
@@ -34,6 +35,7 @@ import {
   ChevronDown,
   Columns2,
   Download,
+  FileText,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
@@ -57,6 +59,7 @@ import { DiffScroll } from "@/components/diff-scroll";
 import { syntaxTokenStyleFor } from "@/styles/syntax-token-styles";
 import { WORKSPACE_SECONDARY_HEADER_HEIGHT } from "@/constants/layout";
 import { Fonts } from "@/constants/theme";
+import type { Theme } from "@/styles/theme";
 import { shouldAnchorHeaderBeforeCollapse } from "@/git/diff-scroll";
 import {
   buildSplitDiffRows,
@@ -109,6 +112,9 @@ import {
 } from "@/review";
 
 export type { GitActionId, GitAction, GitActions } from "@/git/policy";
+
+const ThemedFileText = withUnistyles(FileText);
+const foregroundMutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
 function fileHeaderPressableStyle({ pressed }: PressableStateCallbackType) {
   return [styles.fileHeader, pressed && styles.fileHeaderPressed];
@@ -164,6 +170,7 @@ interface DiffFileSectionProps {
   file: ParsedDiffFile;
   isExpanded: boolean;
   onToggle: (path: string) => void;
+  onOpenFile?: (path: string) => void;
   onHeaderHeightChange?: (path: string, height: number) => void;
   testID?: string;
 }
@@ -236,6 +243,62 @@ function lineTypeBackground(type: DiffLine["type"] | undefined | null) {
   if (type === "remove") return styles.removeLineContainer;
   if (type === "header") return styles.headerLineContainer;
   return styles.contextLineContainer;
+}
+
+interface DiffFileOpenButtonProps {
+  path: string;
+  visible: boolean;
+  onPressIn: (event: GestureResponderEvent) => void;
+  onPress: (event: GestureResponderEvent) => void;
+  testID?: string;
+}
+
+function DiffFileOpenButton({
+  path,
+  visible,
+  onPressIn,
+  onPress,
+  testID,
+}: DiffFileOpenButtonProps) {
+  const containerStyle = useMemo(
+    () => [
+      styles.fileHeaderOpenButtonContainer,
+      visible
+        ? styles.fileHeaderOpenButtonContainerVisible
+        : styles.fileHeaderOpenButtonContainerHidden,
+    ],
+    [visible],
+  );
+  const buttonStyle = useCallback(
+    ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
+      styles.fileHeaderOpenButton,
+      (Boolean(hovered) || pressed) && styles.fileHeaderOpenButtonActive,
+    ],
+    [],
+  );
+
+  return (
+    <View style={containerStyle} pointerEvents={visible ? "auto" : "none"}>
+      <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild disabled={!visible}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Open ${path}`}
+            hitSlop={6}
+            onPressIn={onPressIn}
+            onPress={onPress}
+            style={buttonStyle}
+            testID={testID}
+          >
+            <ThemedFileText size={12} uniProps={foregroundMutedColorMapping} />
+          </Pressable>
+        </TooltipTrigger>
+        <TooltipContent side="top" align="center" offset={8}>
+          <Text style={styles.tooltipText}>Open file</Text>
+        </TooltipContent>
+      </Tooltip>
+    </View>
+  );
 }
 
 function DiffGutterCell({
@@ -791,9 +854,12 @@ const DiffFileHeader = memo(function DiffFileHeader({
   file,
   isExpanded,
   onToggle,
+  onOpenFile,
   onHeaderHeightChange,
   testID,
 }: DiffFileSectionProps) {
+  const isCompact = useIsCompactFormFactor();
+  const [isHovered, setIsHovered] = useState(false);
   const layoutYRef = useRef<number | null>(null);
   const pressHandledRef = useRef(false);
   const pressInRef = useRef<{ ts: number; pageX: number; pageY: number } | null>(null);
@@ -835,13 +901,42 @@ const DiffFileHeader = memo(function DiffFileHeader({
     [toggleExpanded],
   );
 
+  const handlePointerEnter = useCallback(() => {
+    setIsHovered(true);
+  }, []);
+
+  const handlePointerLeave = useCallback(() => {
+    setIsHovered(false);
+  }, []);
+
+  const handleOpenFilePressIn = useCallback((event: GestureResponderEvent) => {
+    pressHandledRef.current = true;
+    event.stopPropagation();
+  }, []);
+
+  const handleOpenFilePress = useCallback(
+    (event: GestureResponderEvent) => {
+      pressHandledRef.current = true;
+      event.stopPropagation();
+      onOpenFile?.(file.path);
+    },
+    [file.path, onOpenFile],
+  );
+
   const containerStyle = useMemo(
     () => [styles.fileSectionHeaderContainer, isExpanded && styles.fileSectionHeaderExpanded],
     [isExpanded],
   );
+  const showOpenFileButton = Boolean(onOpenFile) && (isHovered || isNative || isCompact);
 
   return (
-    <View style={containerStyle} onLayout={handleLayout} testID={testID}>
+    <View
+      style={containerStyle}
+      onLayout={handleLayout}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+      testID={testID}
+    >
       <Tooltip delayDuration={300} enabledOnDesktop enabledOnMobile={false}>
         <TooltipTrigger asChild>
           <Pressable
@@ -862,6 +957,15 @@ const DiffFileHeader = memo(function DiffFileHeader({
                   ? ` ${file.path.slice(0, file.path.lastIndexOf("/"))}`
                   : ""}
               </Text>
+              {onOpenFile && file.isNew ? (
+                <DiffFileOpenButton
+                  path={file.path}
+                  visible={showOpenFileButton}
+                  onPressIn={handleOpenFilePressIn}
+                  onPress={handleOpenFilePress}
+                  testID={testID ? `${testID}-open-file` : undefined}
+                />
+              ) : null}
               {file.isNew && (
                 <View style={styles.newBadge}>
                   <Text style={styles.newBadgeText}>New</Text>
@@ -874,6 +978,15 @@ const DiffFileHeader = memo(function DiffFileHeader({
               )}
             </View>
             <View style={styles.fileHeaderRight}>
+              {onOpenFile && !file.isNew ? (
+                <DiffFileOpenButton
+                  path={file.path}
+                  visible={showOpenFileButton}
+                  onPressIn={handleOpenFilePressIn}
+                  onPress={handleOpenFilePress}
+                  testID={testID ? `${testID}-open-file` : undefined}
+                />
+              ) : null}
               <DiffStat additions={file.additions} deletions={file.deletions} />
             </View>
           </Pressable>
@@ -1062,6 +1175,7 @@ interface GitDiffPaneProps {
   cwd: string;
   hideHeaderRow?: boolean;
   enabled?: boolean;
+  onOpenFile?: (path: string) => void;
 }
 
 type PressableStyleFn = (
@@ -1476,6 +1590,7 @@ export function GitDiffPane({
   cwd,
   hideHeaderRow,
   enabled,
+  onOpenFile,
 }: GitDiffPaneProps) {
   const { theme } = useUnistyles();
   const isMobile = useIsCompactFormFactor();
@@ -1884,6 +1999,7 @@ export function GitDiffPane({
             file={item.file}
             isExpanded={item.isExpanded}
             onToggle={handleToggleExpanded}
+            onOpenFile={onOpenFile}
             onHeaderHeightChange={handleHeaderHeightChange}
             testID={`diff-file-${item.fileIndex}`}
           />
@@ -1905,6 +2021,7 @@ export function GitDiffPane({
       handleBodyHeightChange,
       handleHeaderHeightChange,
       handleToggleExpanded,
+      onOpenFile,
       reviewActions,
       wrapLines,
     ],
@@ -2335,6 +2452,26 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[1],
     flexShrink: 0,
+  },
+  fileHeaderOpenButtonContainer: {
+    width: 16,
+    height: 16,
+  },
+  fileHeaderOpenButtonContainerVisible: {
+    opacity: 1,
+  },
+  fileHeaderOpenButtonContainerHidden: {
+    opacity: 0,
+  },
+  fileHeaderOpenButton: {
+    width: 16,
+    height: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: theme.borderRadius.md,
+  },
+  fileHeaderOpenButtonActive: {
+    backgroundColor: theme.colors.surface3,
   },
   fileName: {
     fontSize: theme.fontSize.sm,
