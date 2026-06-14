@@ -1,8 +1,7 @@
-import { afterAll, describe, expect, test, vi } from "vitest";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { describe, expect, test, vi } from "vitest";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import type { Event as OpenCodeEvent } from "@opencode-ai/sdk/v2/client";
@@ -11,7 +10,6 @@ import {
   OpenCodeAgentClient,
   translateOpenCodeEvent,
 } from "./opencode-agent.js";
-import { OpenCodeServerManager } from "./opencode/server-manager.js";
 import { streamSession } from "./test-utils/session-stream-adapter.js";
 import {
   TestOpenCodeClient,
@@ -34,7 +32,7 @@ function tmpCwd(): string {
   }
 }
 
-const TEST_MODEL = "openrouter/~openai/gpt-mini-latest";
+const TEST_MODEL = "opencode/big-pickle";
 
 interface TurnResult {
   events: AgentStreamEvent[];
@@ -82,20 +80,99 @@ async function collectTurnEvents(iterator: AsyncGenerator<AgentStreamEvent>): Pr
   return result;
 }
 
-function isBinaryInstalled(binary: string): boolean {
-  try {
-    const out = execFileSync("which", [binary], { encoding: "utf8" }).trim();
-    return out.length > 0;
-  } catch {
-    return false;
-  }
+function assistantTurnEvents({
+  sessionId = "session-1",
+  text = "Hello from OpenCode",
+}: {
+  sessionId?: string;
+  text?: string;
+} = {}): unknown[] {
+  return [
+    {
+      type: "message.updated",
+      properties: {
+        info: {
+          id: "msg_assistant",
+          sessionID: sessionId,
+          role: "assistant",
+        },
+      },
+    },
+    {
+      type: "message.part.delta",
+      properties: {
+        sessionID: sessionId,
+        messageID: "msg_assistant",
+        partID: "prt_text",
+        field: "text",
+        delta: text,
+      },
+    },
+    { type: "session.idle", properties: { sessionID: sessionId } },
+  ];
 }
 
-const hasOpenCode = isBinaryInstalled("opencode");
-const hasOpenRouterKey = Boolean(process.env.OPENROUTER_API_KEY);
-const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
+function manualCompactEvents({
+  sessionId = "session-1",
+  summaryText = "## Goal\n- Preserve context while continuing the task.",
+}: {
+  sessionId?: string;
+  summaryText?: string;
+} = {}): OpenCodeEvent[] {
+  return [
+    {
+      type: "message.updated",
+      properties: {
+        info: {
+          id: "msg_compact_user",
+          sessionID: sessionId,
+          role: "user",
+        },
+      },
+    },
+    {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_compact",
+          sessionID: sessionId,
+          messageID: "msg_compact_user",
+          type: "compaction",
+          auto: false,
+        },
+      },
+    },
+    {
+      type: "message.updated",
+      properties: {
+        info: {
+          id: "msg_compact_summary",
+          sessionID: sessionId,
+          role: "assistant",
+          providerID: "test-provider",
+          modelID: "gpt-5.5",
+        },
+      },
+    },
+    {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_compact_summary",
+          sessionID: sessionId,
+          messageID: "msg_compact_summary",
+          type: "text",
+          text: summaryText,
+          time: { start: 1, end: 2 },
+        },
+      },
+    },
+    { type: "session.compacted", properties: { sessionID: sessionId } },
+    { type: "session.idle", properties: { sessionID: sessionId } },
+  ];
+}
 
-(canRunLiveOpenCodeTurns ? describe : describe.skip)("OpenCodeAgentClient smoke tests", () => {
+describe("OpenCodeAgentClient adapter smoke tests", () => {
   const logger = createTestLogger();
   const buildConfig = (cwd: string): AgentSessionConfig => ({
     provider: "opencode",
@@ -103,16 +180,13 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
     model: TEST_MODEL,
   });
 
-  afterAll(async () => {
-    await OpenCodeServerManager.getInstance(logger).shutdown();
-  });
-
   test("creates a session with valid id and provider", async () => {
     const cwd = tmpCwd();
-    const client = new OpenCodeAgentClient(logger);
+    const runtime = new TestOpenCodeRuntime();
+    runtime.enqueueClient(new TestOpenCodeClient());
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
     const session = await client.createSession(buildConfig(cwd));
 
-    // HARD ASSERT: Session has required fields
     expect(typeof session.id).toBe("string");
     expect(session.id.length).toBeGreaterThan(0);
     expect(session.provider).toBe("opencode");
@@ -123,44 +197,103 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
 
   test("single turn completes with streaming deltas", async () => {
     const cwd = tmpCwd();
-    const client = new OpenCodeAgentClient(logger);
+    const runtime = new TestOpenCodeRuntime();
+    const openCodeClient = new TestOpenCodeClient();
+    openCodeClient.sessionPromptAsyncEvents = assistantTurnEvents();
+    runtime.enqueueClient(openCodeClient);
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
     const session = await client.createSession(buildConfig(cwd));
 
     const iterator = streamSession(session, "Say hello");
     const turn = await collectTurnEvents(iterator);
 
-    // HARD ASSERT: Turn completed successfully
     expect(turn.turnCompleted).toBe(true);
     expect(turn.turnFailed).toBe(false);
-
-    // HARD ASSERT: Got at least one assistant message
     expect(turn.assistantMessages.length).toBeGreaterThan(0);
-
-    // HARD ASSERT: Each delta is non-empty
     for (const msg of turn.assistantMessages) {
       expect(msg.text.length).toBeGreaterThan(0);
     }
-
-    // HARD ASSERT: Concatenated deltas form non-empty response
     const fullResponse = turn.assistantMessages.map((m) => m.text).join("");
-    expect(fullResponse.length).toBeGreaterThan(0);
+    expect(fullResponse).toBe("Hello from OpenCode");
+    expect(openCodeClient.calls.sessionPromptAsync).toEqual([
+      expect.objectContaining({
+        sessionID: "session-1",
+        directory: cwd,
+        model: { providerID: "opencode", modelID: "big-pickle" },
+        agent: "build",
+      }),
+    ]);
+
+    await session.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }, 120_000);
+
+  test("manual compact hides the generated summary text", async () => {
+    const cwd = tmpCwd();
+    const runtime = new TestOpenCodeRuntime();
+    const openCodeClient = new TestOpenCodeClient();
+    openCodeClient.sessionSummarizeEvents = manualCompactEvents();
+    runtime.enqueueClient(openCodeClient);
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
+    const session = await client.createSession({
+      provider: "opencode",
+      cwd,
+      model: "test-provider/gpt-5.5",
+    });
+
+    const turn = await collectTurnEvents(streamSession(session, "/compact"));
+
+    expect(turn.turnCompleted).toBe(true);
+    expect(turn.assistantMessages).toEqual([]);
+    expect(turn.allTimelineItems).toEqual([
+      { type: "user_message", text: "/compact", messageId: "msg_compact_user" },
+      { type: "compaction", status: "loading", trigger: "manual" },
+      { type: "compaction", status: "completed" },
+    ]);
+    expect(openCodeClient.calls.sessionSummarize).toEqual([
+      expect.objectContaining({
+        sessionID: "session-1",
+        directory: cwd,
+        providerID: "test-provider",
+        modelID: "gpt-5.5",
+      }),
+    ]);
 
     await session.close();
     rmSync(cwd, { recursive: true, force: true });
   }, 120_000);
 
   test("listModels returns models with required fields", async () => {
-    const client = new OpenCodeAgentClient(logger);
-    const models = await client.listModels({ cwd: os.homedir(), force: false });
+    const runtime = new TestOpenCodeRuntime();
+    const openCodeClient = new TestOpenCodeClient();
+    openCodeClient.providerListResponse = {
+      data: {
+        connected: ["opencode"],
+        all: [
+          {
+            id: "opencode",
+            name: "OpenCode",
+            source: "api",
+            models: {
+              "big-pickle": {
+                name: "Big Pickle",
+                limit: {
+                  context: 200_000,
+                },
+              },
+            },
+          },
+        ],
+      },
+    };
+    runtime.enqueueClient(openCodeClient);
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
+    const cwd = os.homedir();
+    const models = await client.listModels({ cwd, force: false });
 
-    // HARD ASSERT: Returns an array
     expect(Array.isArray(models)).toBe(true);
+    expect(models).toHaveLength(1);
 
-    // HARD ASSERT: At least one model is returned (OpenCode has connected providers)
-    expect(models.length).toBeGreaterThan(0);
-    expect(models.some((model) => model.id === TEST_MODEL)).toBe(true);
-
-    // HARD ASSERT: Each model has required fields with correct types
     for (const model of models) {
       expect(model.provider).toBe("opencode");
       expect(typeof model.id).toBe("string");
@@ -174,17 +307,69 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
         providerId: expect.any(String),
         modelId: expect.any(String),
       });
-      // contextWindowMaxTokens is upstream-provided and may be absent for some
-      // OpenCode-routed providers; assert the type only when present.
-      if (model.metadata?.contextWindowMaxTokens !== undefined) {
-        expect(typeof model.metadata.contextWindowMaxTokens).toBe("number");
-      }
+      expect(typeof model.metadata?.contextWindowMaxTokens).toBe("number");
     }
+    expect(models[0]).toMatchObject({
+      id: TEST_MODEL,
+      label: "Big Pickle",
+      metadata: {
+        providerId: "opencode",
+        modelId: "big-pickle",
+        contextWindowMaxTokens: 200_000,
+      },
+    });
+    expect(openCodeClient.calls.providerList).toEqual([{ directory: cwd }]);
   }, 60_000);
+
+  test("limits concurrent OpenCode metadata requests across clients", async () => {
+    const runtime = new TestOpenCodeRuntime();
+    let activeProviderListCalls = 0;
+    let maxActiveProviderListCalls = 0;
+    const response = {
+      data: {
+        connected: ["opencode"],
+        all: [
+          {
+            id: "opencode",
+            name: "OpenCode",
+            source: "api",
+            models: {
+              "big-pickle": {
+                name: "Big Pickle",
+              },
+            },
+          },
+        ],
+      },
+    };
+
+    for (let index = 0; index < 12; index += 1) {
+      const openCodeClient = new TestOpenCodeClient();
+      openCodeClient.providerListImplementation = async () => {
+        activeProviderListCalls += 1;
+        maxActiveProviderListCalls = Math.max(maxActiveProviderListCalls, activeProviderListCalls);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        activeProviderListCalls -= 1;
+        return response;
+      };
+      runtime.enqueueClient(openCodeClient);
+    }
+
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
+    await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        client.listModels({ cwd: path.join(os.tmpdir(), `opencode-cwd-${index}`), force: false }),
+      ),
+    );
+
+    expect(maxActiveProviderListCalls).toBeLessThanOrEqual(4);
+  });
 
   test("available modes include build and plan", async () => {
     const cwd = tmpCwd();
-    const client = new OpenCodeAgentClient(logger);
+    const runtime = new TestOpenCodeRuntime();
+    runtime.enqueueClient(new TestOpenCodeClient());
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
     const session = await client.createSession(buildConfig(cwd));
 
     const modes = await session.getAvailableModes();
@@ -198,19 +383,23 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
 
   test("custom agents defined in opencode.json appear in available modes", async () => {
     const cwd = tmpCwd();
-    writeFileSync(
-      path.join(cwd, "opencode.json"),
-      JSON.stringify({
-        agent: {
-          "paseo-test-custom": {
-            description: "Custom agent defined for Paseo integration test",
-            mode: "primary",
-          },
+    const runtime = new TestOpenCodeRuntime();
+    const openCodeClient = new TestOpenCodeClient();
+    openCodeClient.appAgentsResponse = {
+      data: [
+        {
+          name: "paseo-test-custom",
+          description: "Custom agent defined for Paseo integration test",
+          mode: "primary",
         },
-      }),
-    );
+        { name: "compaction", mode: "subagent" },
+        { name: "summary", mode: "subagent" },
+        { name: "title", mode: "subagent" },
+      ],
+    };
+    runtime.enqueueClient(openCodeClient);
 
-    const client = new OpenCodeAgentClient(logger);
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
     const session = await client.createSession(buildConfig(cwd));
 
     const modes = await session.getAvailableModes();
@@ -232,10 +421,46 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
     rmSync(cwd, { recursive: true, force: true });
   }, 60_000);
 
-  test("plan mode blocks edits while build mode can write files", async () => {
+  test("plan and build modes are sent to OpenCode as distinct runtime agents", async () => {
     const cwd = tmpCwd();
-    const planFile = path.join(cwd, "plan-mode-output.txt");
-    const client = new OpenCodeAgentClient(logger);
+    const runtime = new TestOpenCodeRuntime();
+    const planOpenCodeClient = new TestOpenCodeClient();
+    planOpenCodeClient.sessionPromptAsyncEvents = assistantTurnEvents({ text: "Plan response" });
+    const buildOpenCodeClient = new TestOpenCodeClient();
+    buildOpenCodeClient.sessionPromptAsyncEvents = [
+      {
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg_assistant",
+            sessionID: "session-1",
+            role: "assistant",
+          },
+        },
+      },
+      {
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_tool",
+            sessionID: "session-1",
+            messageID: "msg_assistant",
+            type: "tool",
+            tool: "write",
+            callID: "call_write",
+            state: {
+              status: "completed",
+              input: { filePath: "build-mode-output.txt", content: "hello" },
+              output: "created build-mode-output.txt",
+            },
+          },
+        },
+      },
+      ...assistantTurnEvents({ text: "Build response" }),
+    ];
+    runtime.enqueueClient(planOpenCodeClient);
+    runtime.enqueueClient(buildOpenCodeClient);
+    const client = new OpenCodeAgentClient(logger, undefined, { runtime });
 
     const planSession = await client.createSession({
       ...buildConfig(cwd),
@@ -251,8 +476,14 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
 
     expect(planTurn.turnCompleted).toBe(true);
     expect(planTurn.turnFailed).toBe(false);
-    expect(existsSync(planFile)).toBe(false);
     expect(planTurn.toolCalls).toHaveLength(0);
+    expect(planOpenCodeClient.calls.sessionPromptAsync).toEqual([
+      expect.objectContaining({
+        sessionID: "session-1",
+        directory: cwd,
+        agent: "plan",
+      }),
+    ]);
 
     const planResponse = planTurn.assistantMessages
       .map((message) => message.text)
@@ -277,6 +508,13 @@ const canRunLiveOpenCodeTurns = hasOpenCode && hasOpenRouterKey;
     expect(buildTurn.turnCompleted).toBe(true);
     expect(buildTurn.turnFailed).toBe(false);
     expect(buildTurn.toolCalls.some((toolCall) => toolCall.status === "completed")).toBe(true);
+    expect(buildOpenCodeClient.calls.sessionPromptAsync).toEqual([
+      expect.objectContaining({
+        sessionID: "session-1",
+        directory: cwd,
+        agent: "build",
+      }),
+    ]);
 
     const buildResponse = buildTurn.assistantMessages
       .map((message) => message.text)
@@ -582,6 +820,35 @@ describe("OpenCode adapter context-window normalization", () => {
       false,
     );
   });
+
+  test("carries only hex OpenCode agent colors as mode color tiers", () => {
+    expect(
+      __openCodeInternals.mapOpenCodeAgentToMode({
+        name: "review",
+        description: "Review code",
+        color: "#ff6b6b",
+      }),
+    ).toMatchObject({
+      id: "review",
+      label: "Review",
+      description: "Review code",
+      colorTier: "#ff6b6b",
+    });
+
+    expect(
+      __openCodeInternals.mapOpenCodeAgentToMode({
+        name: "creative",
+        color: "accent",
+      }),
+    ).not.toHaveProperty("colorTier");
+
+    expect(
+      __openCodeInternals.mapOpenCodeAgentToMode({
+        name: "debug",
+        color: "#fff",
+      }),
+    ).not.toHaveProperty("colorTier");
+  });
 });
 
 describe("OpenCode adapter startTurn error handling", () => {
@@ -618,6 +885,43 @@ describe("OpenCode adapter startTurn error handling", () => {
         },
       ]);
       expect(openCodeClient.calls.mcpConnect).toEqual([]);
+
+      await session.close();
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("fails the turn when OpenCode reports MCP add failure in data payload", async () => {
+    const runtime = new TestOpenCodeRuntime();
+    const openCodeClient = new TestOpenCodeClient();
+    openCodeClient.mcpAddResponse = {
+      data: {
+        paseo: {
+          status: "failed",
+          error: "SSE error: Non-200 status code (400)",
+        },
+      },
+    };
+    runtime.enqueueClient(openCodeClient);
+    const cwd = tmpCwd();
+    const client = new OpenCodeAgentClient(createTestLogger(), undefined, { runtime });
+
+    try {
+      const session = await client.createSession({
+        provider: "opencode",
+        cwd,
+        mcpServers: {
+          paseo: {
+            type: "http",
+            url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=test-agent",
+          },
+        },
+      });
+
+      await expect(collectTurnEvents(streamSession(session, "hello"))).rejects.toThrow(
+        /Failed to add OpenCode MCP server 'paseo': SSE error/,
+      );
 
       await session.close();
     } finally {
@@ -937,6 +1241,10 @@ describe("OpenCode adapter startTurn error handling", () => {
   test("streamHistory preserves OpenCode replay timestamps from message and part times", async () => {
     const fakeClient = {
       session: {
+        get: vi.fn().mockResolvedValue({
+          data: { revert: undefined },
+          error: undefined,
+        }),
         messages: vi.fn().mockResolvedValue({
           data: [
             {
@@ -1029,6 +1337,10 @@ describe("OpenCode adapter startTurn error handling", () => {
   test("streamHistory omits replay timestamps when OpenCode omits times", async () => {
     const fakeClient = {
       session: {
+        get: vi.fn().mockResolvedValue({
+          data: { revert: undefined },
+          error: undefined,
+        }),
         messages: vi.fn().mockResolvedValue({
           data: [
             {
@@ -1070,6 +1382,171 @@ describe("OpenCode adapter startTurn error handling", () => {
         type: "timeline",
         provider: "opencode",
         item: { type: "assistant_message", text: "no clocks here" },
+      },
+    ]);
+  });
+
+  test("streamHistory maps persisted OpenCode tool parts through canonical detail branches", async () => {
+    const patchText = [
+      "*** Begin Patch",
+      "*** Delete File: /tmp/repo/src/App.tsx",
+      "*** End Patch",
+    ].join("\n");
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockResolvedValue({
+          data: { revert: undefined },
+          error: undefined,
+        }),
+        messages: vi.fn().mockResolvedValue({
+          data: [
+            {
+              info: {
+                id: "msg_assistant",
+                sessionID: "ses_unit_test",
+                role: "assistant",
+              },
+              parts: [
+                {
+                  id: "part-grep",
+                  sessionID: "ses_unit_test",
+                  messageID: "msg_assistant",
+                  type: "tool",
+                  tool: "grep",
+                  callID: "call-grep",
+                  state: {
+                    status: "completed",
+                    input: { pattern: "sendCorrelatedSessionRequest" },
+                  },
+                },
+                {
+                  id: "part-skill",
+                  sessionID: "ses_unit_test",
+                  messageID: "msg_assistant",
+                  type: "tool",
+                  tool: "skill",
+                  callID: "call-skill",
+                  state: {
+                    status: "completed",
+                    input: { name: "diagnose" },
+                    output: '<skill_content name="diagnose"># Skill: diagnose</skill_content>',
+                  },
+                },
+                {
+                  id: "part-apply-patch",
+                  sessionID: "ses_unit_test",
+                  messageID: "msg_assistant",
+                  type: "tool",
+                  tool: "apply_patch",
+                  callID: "call-apply-patch",
+                  state: {
+                    status: "completed",
+                    input: { patchText },
+                    output: "Success. Updated the following files:\nD /tmp/repo/src/App.tsx",
+                  },
+                },
+                {
+                  id: "part-todowrite",
+                  sessionID: "ses_unit_test",
+                  messageID: "msg_assistant",
+                  type: "tool",
+                  tool: "todowrite",
+                  callID: "call-todowrite",
+                  state: {
+                    status: "completed",
+                    input: {
+                      todos: [
+                        {
+                          content: "Inspect current directory and existing files",
+                          status: "completed",
+                          priority: "high",
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+          error: undefined,
+        }),
+      },
+    } as never;
+
+    const session = new __openCodeInternals.OpenCodeAgentSession(
+      { provider: "opencode", cwd: "/tmp/repo" },
+      fakeClient,
+      "ses_unit_test",
+      createTestLogger(),
+    );
+
+    const history: AgentStreamEvent[] = [];
+    for await (const event of session.streamHistory()) {
+      history.push(event);
+    }
+
+    expect(history).toEqual([
+      {
+        type: "timeline",
+        provider: "opencode",
+        item: {
+          type: "tool_call",
+          callId: "call-grep",
+          name: "grep",
+          status: "completed",
+          detail: {
+            type: "search",
+            query: "sendCorrelatedSessionRequest",
+            toolName: "grep",
+          },
+          error: null,
+        },
+      },
+      {
+        type: "timeline",
+        provider: "opencode",
+        item: {
+          type: "tool_call",
+          callId: "call-skill",
+          name: "skill",
+          status: "completed",
+          detail: {
+            type: "plain_text",
+            label: "diagnose",
+            icon: "sparkles",
+            text: '<skill_content name="diagnose"># Skill: diagnose</skill_content>',
+          },
+          error: null,
+        },
+      },
+      {
+        type: "timeline",
+        provider: "opencode",
+        item: {
+          type: "tool_call",
+          callId: "call-apply-patch",
+          name: "apply_patch",
+          status: "completed",
+          detail: {
+            type: "edit",
+            filePath: "/tmp/repo/src/App.tsx",
+            unifiedDiff: [
+              "diff --git a//tmp/repo/src/App.tsx b//tmp/repo/src/App.tsx",
+              "--- a//tmp/repo/src/App.tsx",
+              "+++ /dev/null",
+            ].join("\n"),
+          },
+          error: null,
+        },
+      },
+      {
+        type: "timeline",
+        provider: "opencode",
+        item: {
+          type: "todo",
+          items: [{ text: "Inspect current directory and existing files", completed: true }],
+        },
       },
     ]);
   });
@@ -1213,7 +1690,156 @@ describe("OpenCodeAgentClient env", () => {
 });
 
 describe("OpenCode persisted sessions", () => {
-  test("listPersistedAgents returns only sessions whose cwd matches the requested cwd", async () => {
+  test("replay hides summaries produced by manual compact", () => {
+    const timeline = __openCodeInternals.buildOpenCodeSessionTimeline([
+      {
+        info: {
+          id: "msg_compact_user",
+          sessionID: "ses_1",
+          role: "user",
+          time: { created: 1000 },
+          agent: "build",
+          model: { providerID: "test-provider", modelID: "gpt-5.5" },
+        },
+        parts: [
+          {
+            id: "prt_compact_text",
+            sessionID: "ses_1",
+            messageID: "msg_compact_user",
+            type: "text",
+            text: "/compact",
+          },
+          {
+            id: "prt_compact",
+            sessionID: "ses_1",
+            messageID: "msg_compact_user",
+            type: "compaction",
+            auto: false,
+          },
+        ],
+      },
+      {
+        info: {
+          id: "msg_compact_summary",
+          sessionID: "ses_1",
+          role: "assistant",
+          time: { created: 1001, completed: 1002 },
+          providerID: "test-provider",
+          modelID: "gpt-5.5",
+        },
+        parts: [
+          {
+            id: "prt_summary",
+            sessionID: "ses_1",
+            messageID: "msg_compact_summary",
+            type: "text",
+            text: "## Goal\n- Preserve context while continuing the task.",
+          },
+        ],
+      },
+      {
+        info: {
+          id: "msg_next_user",
+          sessionID: "ses_1",
+          role: "user",
+          time: { created: 1003 },
+          agent: "build",
+          model: { providerID: "test-provider", modelID: "gpt-5.5" },
+        },
+        parts: [
+          {
+            id: "prt_next_user",
+            sessionID: "ses_1",
+            messageID: "msg_next_user",
+            type: "text",
+            text: "continue",
+          },
+        ],
+      },
+    ]);
+
+    expect(timeline).toEqual([
+      { type: "user_message", text: "/compact", messageId: "msg_compact_user" },
+      { type: "compaction", status: "completed", trigger: "manual" },
+      { type: "user_message", text: "continue", messageId: "msg_next_user" },
+    ]);
+  });
+
+  test("replay suppresses OpenCode compaction summary messages", () => {
+    const timeline = __openCodeInternals.buildOpenCodeSessionTimeline([
+      {
+        info: {
+          id: "msg_compaction_user",
+          sessionID: "ses_1",
+          role: "user",
+          time: { created: 1000 },
+          agent: "build",
+          model: { providerID: "opencode", modelID: "big-pickle" },
+        },
+        parts: [
+          {
+            id: "prt_compaction",
+            sessionID: "ses_1",
+            messageID: "msg_compaction_user",
+            type: "compaction",
+            auto: true,
+          },
+        ],
+      },
+      {
+        info: {
+          id: "msg_compaction_summary",
+          sessionID: "ses_1",
+          role: "assistant",
+          time: { created: 1001, completed: 1002 },
+          parentID: "msg_compaction_user",
+          providerID: "opencode",
+          modelID: "big-pickle",
+          mode: "compaction",
+          agent: "compaction",
+          path: { cwd: "/workspace/repo", root: "/workspace/repo" },
+          summary: true,
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+        parts: [
+          {
+            id: "prt_summary",
+            sessionID: "ses_1",
+            messageID: "msg_compaction_summary",
+            type: "text",
+            text: "## Goal\n- Preserve context while continuing the task.",
+          },
+        ],
+      },
+      {
+        info: {
+          id: "msg_user_after_compaction",
+          sessionID: "ses_1",
+          role: "user",
+          time: { created: 1003 },
+          agent: "build",
+          model: { providerID: "opencode", modelID: "big-pickle" },
+        },
+        parts: [
+          {
+            id: "prt_user_after_compaction",
+            sessionID: "ses_1",
+            messageID: "msg_user_after_compaction",
+            type: "text",
+            text: "/create-pr",
+          },
+        ],
+      },
+    ]);
+
+    expect(timeline).toEqual([
+      { type: "compaction", status: "completed", trigger: "auto" },
+      { type: "user_message", text: "/create-pr", messageId: "msg_user_after_compaction" },
+    ]);
+  });
+
+  test("listImportableSessions returns rows without hydrating session messages", async () => {
     const runtime = new TestOpenCodeRuntime();
     const openCodeClient = new TestOpenCodeClient();
     const cwd = "/workspace/repo";
@@ -1312,45 +1938,101 @@ describe("OpenCode persisted sessions", () => {
     runtime.enqueueClient(openCodeClient);
 
     const client = new OpenCodeAgentClient(createTestLogger(), undefined, { runtime });
-    const descriptors = await client.listPersistedAgents({ cwd, limit: 1 });
+    const sessions = await client.listImportableSessions({ cwd, limit: 1 });
 
-    expect(descriptors).toHaveLength(1);
-    expect(descriptors[0]).toMatchObject({
-      provider: "opencode",
-      sessionId: "ses_new",
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({
+      providerHandleId: "ses_new",
       cwd,
       title: "New session",
-      persistence: {
-        provider: "opencode",
-        sessionId: "ses_new",
-        nativeHandle: "ses_new",
-        metadata: {
-          modeId: "build",
-          model: "opencode/big-pickle",
-        },
-      },
+      firstPromptPreview: null,
+      lastPromptPreview: null,
     });
-    expect(descriptors[0]?.lastActivityAt.toISOString()).toBe("1970-01-01T00:00:03.000Z");
-    expect(descriptors[0]?.timeline).toEqual([
-      { type: "user_message", text: "hello world", messageId: "msg_user" },
-      { type: "reasoning", text: "thinking clearly" },
-      expect.objectContaining({
-        type: "tool_call",
-        callId: "call_shell",
-        status: "completed",
-      }),
-      { type: "assistant_message", text: "hello back" },
-    ]);
+    expect(sessions[0]?.lastActivityAt.toISOString()).toBe("1970-01-01T00:00:03.000Z");
     expect(runtime.clientCreations).toEqual([{ baseUrl: runtime.server.url, directory: cwd }]);
     expect(openCodeClient.calls.experimentalSessionList).toEqual([
       { archived: true, roots: true, limit: 200 },
     ]);
-    expect(openCodeClient.calls.sessionMessages).toEqual([
-      { sessionID: "ses_new", directory: cwd },
+    expect(openCodeClient.calls.sessionMessages).toEqual([]);
+  });
+
+  test("importSession reads only the selected OpenCode session without listing", async () => {
+    const runtime = new TestOpenCodeRuntime();
+    const metadataClient = new TestOpenCodeClient();
+    const resumedClient = new TestOpenCodeClient();
+    const cwd = "/workspace/repo";
+    const selectedSession = {
+      id: "ses_selected",
+      directory: cwd,
+      title: "Selected session",
+      time: { created: 2000, updated: 3000 },
+    };
+    const messages = [
+      {
+        info: {
+          id: "msg_user",
+          sessionID: "ses_selected",
+          role: "user",
+          time: { created: 2100 },
+          agent: "build",
+          model: { providerID: "opencode", modelID: "big-pickle" },
+        },
+        parts: [
+          {
+            id: "prt_user",
+            sessionID: "ses_selected",
+            messageID: "msg_user",
+            type: "text",
+            text: "import only this session",
+            time: { start: 2100 },
+          },
+        ],
+      },
+    ];
+    metadataClient.sessionGetResponse = { data: selectedSession };
+    metadataClient.sessionMessagesResponse = { data: messages };
+    resumedClient.sessionGetResponse = { data: selectedSession };
+    resumedClient.sessionMessagesResponse = { data: messages };
+    runtime.enqueueClient(metadataClient);
+    runtime.enqueueClient(resumedClient);
+
+    const client = new OpenCodeAgentClient(createTestLogger(), undefined, { runtime });
+    const imported = await client.importSession(
+      { providerHandleId: "ses_selected", cwd },
+      {
+        config: { provider: "opencode", cwd },
+        storedConfig: { provider: "opencode", cwd },
+      },
+    );
+
+    expect(metadataClient.calls.experimentalSessionList).toEqual([]);
+    expect(metadataClient.calls.sessionGet).toEqual([
+      { sessionID: "ses_selected", directory: cwd },
+    ]);
+    expect(metadataClient.calls.sessionMessages).toEqual([
+      { sessionID: "ses_selected", directory: cwd },
+    ]);
+    expect(imported.config).toMatchObject({
+      provider: "opencode",
+      cwd,
+      title: "Selected session",
+      modeId: "build",
+      model: "opencode/big-pickle",
+    });
+    expect(imported.persistence).toMatchObject({
+      provider: "opencode",
+      sessionId: "ses_selected",
+      nativeHandle: "ses_selected",
+    });
+    expect(imported.timeline.map((entry) => entry.item)).toEqual([
+      { type: "user_message", text: "import only this session", messageId: "msg_user" },
+    ]);
+    expect(resumedClient.calls.sessionMessages).toEqual([
+      { sessionID: "ses_selected", directory: cwd },
     ]);
   });
 
-  test("listPersistedAgents matches Windows cwd paths with forward slashes", async () => {
+  test("listImportableSessions matches Windows cwd paths with forward slashes", async () => {
     const runtime = new TestOpenCodeRuntime();
     const openCodeClient = new TestOpenCodeClient();
     const requestedCwd = "C:/Users/Administrator/GhostFactory";
@@ -1375,12 +2057,11 @@ describe("OpenCode persisted sessions", () => {
     runtime.enqueueClient(openCodeClient);
 
     const client = new OpenCodeAgentClient(createTestLogger(), undefined, { runtime });
-    const descriptors = await client.listPersistedAgents({ cwd: requestedCwd, limit: 1 });
+    const sessions = await client.listImportableSessions({ cwd: requestedCwd, limit: 1 });
 
-    expect(descriptors).toHaveLength(1);
-    expect(descriptors[0]).toMatchObject({
-      provider: "opencode",
-      sessionId: "ses_windows",
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({
+      providerHandleId: "ses_windows",
       cwd: storedCwd,
       title: "Windows session",
     });

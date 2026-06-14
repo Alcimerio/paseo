@@ -1,12 +1,12 @@
 import { homedir } from "node:os";
 import type { Logger } from "pino";
+import { z } from "zod";
 
-import { findExecutable, isCommandAvailable } from "../../../utils/executable.js";
-import { execCommand } from "../../../utils/spawn.js";
-import type { AgentProvider } from "../agent-sdk-types.js";
-import { createProviderEnvSpec } from "../provider-launch-config.js";
+import type { AgentCapabilityFlags, AgentProvider } from "../agent-sdk-types.js";
+import { checkProviderLaunchAvailable, resolveProviderLaunch } from "../provider-launch-config.js";
 import {
   ACPAgentClient,
+  DEFAULT_ACP_CAPABILITIES,
   deriveModelDefinitionsFromACP,
   deriveModesFromACP,
   type SessionStateResponse,
@@ -15,11 +15,20 @@ import {
   formatDiagnosticStatus,
   formatProviderDiagnostic,
   formatProviderDiagnosticError,
+  buildBinaryDiagnosticRows,
   toDiagnosticErrorMessage,
 } from "./diagnostic-utils.js";
 
 const ACP_DIAGNOSTIC_INITIALIZE_TIMEOUT_MS = 8_000;
 const ACP_DIAGNOSTIC_SESSION_TIMEOUT_MS = 8_000;
+
+export const GenericACPProviderParamsSchema = z
+  .object({
+    supportsMcpServers: z.boolean().optional(),
+  })
+  .passthrough();
+
+type GenericACPProviderParams = z.infer<typeof GenericACPProviderParamsSchema>;
 
 interface GenericACPAgentClientOptions {
   logger: Logger;
@@ -27,6 +36,7 @@ interface GenericACPAgentClientOptions {
   env?: Record<string, string>;
   providerId?: string;
   label?: string;
+  providerParams?: unknown;
   waitForInitialCommands?: boolean;
   initialCommandsWaitTimeoutMs?: number;
 }
@@ -44,6 +54,7 @@ export class GenericACPAgentClient extends ACPAgentClient {
         env: options.env,
       },
       defaultCommand: options.command,
+      capabilities: buildGenericACPCapabilities(options),
       waitForInitialCommands: options.waitForInitialCommands,
       initialCommandsWaitTimeoutMs: options.initialCommandsWaitTimeoutMs,
     });
@@ -61,15 +72,18 @@ export class GenericACPAgentClient extends ACPAgentClient {
   }
 
   override async isAvailable(): Promise<boolean> {
-    return isCommandAvailable(this.command[0]);
+    const launch = await this.resolveConfiguredLaunch();
+    const availability = await checkProviderLaunchAvailable(launch);
+    return availability.available;
   }
 
   async getDiagnostic(): Promise<{ diagnostic: string }> {
     const providerName = formatProviderName(this.label, this.providerId);
 
     try {
-      const resolvedBinary = await findExecutable(this.command[0]);
-      const available = resolvedBinary !== null;
+      const launch = await this.resolveConfiguredLaunch();
+      const availability = await checkProviderLaunchAvailable(launch);
+      const available = availability.available;
       const versionProbe = buildVersionProbeCommand(this.command);
       const probeResult = available
         ? await this.runDiagnosticACPProbe()
@@ -85,16 +99,17 @@ export class GenericACPAgentClient extends ACPAgentClient {
         diagnostic: formatProviderDiagnostic(providerName, [
           { label: "Provider ID", value: this.providerId ?? "unknown" },
           { label: "Configured command", value: this.command.join(" ") },
-          { label: "Launcher binary", value: resolvedBinary ?? "not found" },
+          ...(await buildBinaryDiagnosticRows(launch, availability, {
+            binaryLabel: "Launcher binary",
+            versionCommand: {
+              command: versionProbe.command,
+              args: versionProbe.args,
+              env: this.runtimeSettings?.env,
+            },
+          })),
           {
             label: "Version command",
             value: formatCommand(versionProbe.command, versionProbe.args),
-          },
-          {
-            label: "Version",
-            value: resolvedBinary
-              ? await resolveCommandVersion(versionProbe, this.runtimeSettings?.env)
-              : "unknown",
           },
           { label: "ACP initialize", value: probeResult.initialize },
           { label: "ACP session/new", value: probeResult.session },
@@ -108,6 +123,13 @@ export class GenericACPAgentClient extends ACPAgentClient {
         diagnostic: formatProviderDiagnosticError(providerName, error),
       };
     }
+  }
+
+  private async resolveConfiguredLaunch() {
+    return resolveProviderLaunch({
+      commandConfig: { mode: "replace", argv: this.command },
+      defaultBinary: this.command[0],
+    });
   }
 
   private async runDiagnosticACPProbe(): Promise<ACPDiagnosticProbeResult> {
@@ -161,6 +183,18 @@ export class GenericACPAgentClient extends ACPAgentClient {
       };
     }
   }
+}
+
+function buildGenericACPCapabilities(options: GenericACPAgentClientOptions): AgentCapabilityFlags {
+  const params = parseGenericACPProviderParams(options.providerParams);
+  return {
+    ...DEFAULT_ACP_CAPABILITIES,
+    supportsMcpServers: params.supportsMcpServers ?? DEFAULT_ACP_CAPABILITIES.supportsMcpServers,
+  };
+}
+
+function parseGenericACPProviderParams(params: unknown): GenericACPProviderParams {
+  return GenericACPProviderParamsSchema.parse(params ?? {});
 }
 
 interface ACPDiagnosticProbeResult {
@@ -275,21 +309,6 @@ function formatProbeError(currentValue: string, error: unknown): string {
     return currentValue;
   }
   return `Error - ${toDiagnosticErrorMessage(error)}`;
-}
-
-async function resolveCommandVersion(
-  invocation: CommandInvocation,
-  env: Record<string, string> | undefined,
-): Promise<string> {
-  try {
-    const { stdout, stderr } = await execCommand(invocation.command, invocation.args, {
-      ...createProviderEnvSpec({ runtimeSettings: { env } }),
-      timeout: 5_000,
-    });
-    return stdout.trim() || stderr.trim() || "unknown";
-  } catch (error) {
-    return `error: ${toDiagnosticErrorMessage(error)}`;
-  }
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {

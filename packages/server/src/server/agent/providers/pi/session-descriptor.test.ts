@@ -1,297 +1,172 @@
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, test } from "vitest";
+import { expect, test } from "vitest";
 
-import { listPiPersistedAgents } from "./session-descriptor.js";
+import { listPiImportableSessions, readPiImportSessionConfig } from "./session-descriptor.js";
 
-const directorySymlinkType = process.platform === "win32" ? "junction" : "dir";
-
-function tempRoot(): string {
-  return mkdtempSync(path.join(tmpdir(), "paseo-pi-sessions-"));
-}
-
-function writeJsonl(filePath: string, entries: unknown[]): string {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileSync(filePath, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+async function writeSession(root: string, lines: unknown[]): Promise<string> {
+  const sessionsDir = path.join(root, "sessions", "project");
+  await mkdir(sessionsDir, { recursive: true });
+  const filePath = path.join(sessionsDir, "2026-06-09T00-00-00-000Z_session.jsonl");
+  await writeFile(filePath, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf8");
   return filePath;
 }
 
-function piSession(overrides: {
-  id: string;
-  cwd: string;
-  timestamp?: string;
-  entries?: unknown[];
-}): unknown[] {
-  return [
+test("Pi import config preserves the latest recorded model and thinking level", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "paseo-pi-session-model-"));
+  const cwd = path.join(root, "repo");
+  const sessionFile = await writeSession(root, [
     {
       type: "session",
       version: 3,
-      id: overrides.id,
-      timestamp: overrides.timestamp ?? "2026-01-01T00:00:00.000Z",
-      cwd: overrides.cwd,
+      id: "session-1",
+      timestamp: "2026-06-09T00:00:00.000Z",
+      cwd,
     },
-    ...(overrides.entries ?? []),
-  ];
-}
+    {
+      type: "model_change",
+      id: "model-1",
+      timestamp: "2026-06-09T00:00:01.000Z",
+      provider: "openai-codex",
+      modelId: "gpt-5.1",
+    },
+    {
+      type: "thinking_level_change",
+      id: "thinking-1",
+      timestamp: "2026-06-09T00:00:01.500Z",
+      thinkingLevel: "low",
+    },
+    {
+      type: "message",
+      id: "user-1",
+      timestamp: "2026-06-09T00:00:02.000Z",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "hello" }],
+      },
+    },
+    {
+      type: "model_change",
+      id: "model-2",
+      timestamp: "2026-06-09T00:00:03.000Z",
+      provider: "openrouter",
+      modelId: "anthropic/claude-sonnet-4.5",
+    },
+    {
+      type: "thinking_level_change",
+      id: "thinking-2",
+      timestamp: "2026-06-09T00:00:04.000Z",
+      thinkingLevel: "high",
+    },
+  ]);
 
-function message(input: {
-  role: "user" | "assistant";
-  content: unknown;
-  timestamp: string;
-}): unknown {
-  return {
+  const [descriptor] = await listPiImportableSessions({ sessionDir: path.join(root, "sessions") });
+  const importConfig = await readPiImportSessionConfig(sessionFile);
+
+  expect(descriptor).toMatchObject({
+    providerHandleId: sessionFile,
+    cwd,
+    firstPromptPreview: "hello",
+  });
+  expect(importConfig).toEqual({
+    model: "openrouter/anthropic/claude-sonnet-4.5",
+    thinkingOptionId: "high",
+  });
+});
+
+test("Pi import config can infer model from assistant messages", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "paseo-pi-session-message-model-"));
+  const cwd = path.join(root, "repo");
+  const sessionFile = await writeSession(root, [
+    {
+      type: "session",
+      version: 3,
+      id: "session-2",
+      timestamp: "2026-06-09T00:00:00.000Z",
+      cwd,
+    },
+    {
+      type: "message",
+      id: "user-1",
+      timestamp: "2026-06-09T00:00:01.000Z",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "hello" }],
+      },
+    },
+    {
+      type: "message",
+      id: "assistant-1",
+      timestamp: "2026-06-09T00:00:02.000Z",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "hi" }],
+        provider: "google",
+        model: "gemini-2.5-pro",
+      },
+    },
+  ]);
+
+  const importConfig = await readPiImportSessionConfig(sessionFile);
+
+  expect(importConfig).toEqual({
+    model: "google/gemini-2.5-pro",
+  });
+});
+
+test("Pi import config preserves thinking before a later model in large sessions", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "paseo-pi-session-large-thinking-"));
+  const cwd = path.join(root, "repo");
+  const fillerMessages = Array.from({ length: 2_100 }, (_, index) => ({
     type: "message",
-    id: `entry-${input.timestamp}`,
-    parentId: null,
-    timestamp: input.timestamp,
+    id: `filler-${index}`,
+    timestamp: `2026-06-09T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.000Z`,
     message: {
-      role: input.role,
-      content: input.content,
+      role: "assistant",
+      content: [{ type: "text", text: `filler ${index}` }],
     },
-  };
-}
-
-function sessionInfo(name: string, timestamp: string): unknown {
-  return {
-    type: "session_info",
-    id: `info-${timestamp}`,
-    parentId: null,
-    timestamp,
-    name,
-  };
-}
-
-describe("listPiPersistedAgents", () => {
-  test("lists Pi sessions from the configured agent dir", async () => {
-    const root = tempRoot();
-    const cwd = path.join(root, "project");
-    const sessionsDir = path.join(root, "agent", "sessions", "--project--");
-    const sessionFile = writeJsonl(
-      path.join(sessionsDir, "20260101_session-a.jsonl"),
-      piSession({
-        id: "session-a",
-        cwd,
-        entries: [
-          message({
-            role: "user",
-            content: "first prompt",
-            timestamp: "2026-01-01T00:00:01.000Z",
-          }),
-          message({
-            role: "assistant",
-            content: [{ type: "text", text: "answer" }],
-            timestamp: "2026-01-01T00:00:02.000Z",
-          }),
-          message({
-            role: "user",
-            content: [{ type: "text", text: "last prompt" }],
-            timestamp: "2026-01-01T00:00:03.000Z",
-          }),
-          sessionInfo("Named Pi Session", "2026-01-01T00:00:10.000Z"),
-        ],
-      }),
-    );
-
-    const descriptors = await listPiPersistedAgents({
+  }));
+  const sessionFile = await writeSession(root, [
+    {
+      type: "session",
+      version: 3,
+      id: "session-3",
+      timestamp: "2026-06-09T00:00:00.000Z",
       cwd,
-      env: { PI_CODING_AGENT_DIR: path.join(root, "agent") },
-      homeDir: root,
-    });
+    },
+    {
+      type: "message",
+      id: "user-1",
+      timestamp: "2026-06-09T00:00:01.000Z",
+      message: { role: "user", content: "hello" },
+    },
+    ...fillerMessages,
+    {
+      type: "thinking_level_change",
+      id: "thinking-1",
+      timestamp: "2026-06-09T01:00:00.000Z",
+      thinkingLevel: "low",
+    },
+    {
+      type: "model_change",
+      id: "model-1",
+      timestamp: "2026-06-09T01:00:01.000Z",
+      provider: "openrouter",
+      modelId: "google/gemini-2.5-pro",
+    },
+    {
+      type: "session_info",
+      id: "info-1",
+      timestamp: "2026-06-09T01:00:02.000Z",
+      name: "large session",
+    },
+  ]);
 
-    expect(descriptors).toEqual([
-      {
-        provider: "pi",
-        sessionId: "session-a",
-        cwd,
-        title: "Named Pi Session",
-        lastActivityAt: new Date("2026-01-01T00:00:03.000Z"),
-        persistence: {
-          provider: "pi",
-          sessionId: "session-a",
-          nativeHandle: sessionFile,
-          metadata: {
-            provider: "pi",
-            cwd,
-          },
-        },
-        timeline: [
-          { type: "user_message", text: "first prompt" },
-          { type: "user_message", text: "last prompt" },
-        ],
-      },
-    ]);
-  });
+  const importConfig = await readPiImportSessionConfig(sessionFile);
 
-  test("uses the runtime session-dir override before Pi settings", async () => {
-    const root = tempRoot();
-    const cwd = path.join(root, "project");
-    const agentDir = path.join(root, "agent");
-    const runtimeSessionsDir = path.join(root, "runtime-sessions");
-    const settingsSessionsDir = path.join(root, "settings-sessions");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(
-      path.join(agentDir, "settings.json"),
-      JSON.stringify({ sessionDir: settingsSessionsDir }),
-      "utf8",
-    );
-    writeJsonl(
-      path.join(settingsSessionsDir, "ignored.jsonl"),
-      piSession({ id: "settings-session", cwd }),
-    );
-    writeJsonl(
-      path.join(runtimeSessionsDir, "selected.jsonl"),
-      piSession({
-        id: "runtime-session",
-        cwd,
-        entries: [
-          message({
-            role: "user",
-            content: "from runtime dir",
-            timestamp: "2026-01-01T00:00:01.000Z",
-          }),
-        ],
-      }),
-    );
-
-    const descriptors = await listPiPersistedAgents({
-      cwd,
-      runtimeSettings: {
-        env: {
-          PI_CODING_AGENT_DIR: agentDir,
-          PI_CODING_AGENT_SESSION_DIR: runtimeSessionsDir,
-        },
-      },
-      env: {},
-      homeDir: root,
-    });
-
-    expect(descriptors.map((descriptor) => descriptor.sessionId)).toEqual(["runtime-session"]);
-  });
-
-  test("resolves project settings sessionDir relative to the requested cwd", async () => {
-    const root = tempRoot();
-    const cwd = path.join(root, "project");
-    const projectSettingsDir = path.join(cwd, ".pi");
-    const sessionsDir = path.join(cwd, "relative-sessions");
-    mkdirSync(projectSettingsDir, { recursive: true });
-    writeFileSync(
-      path.join(projectSettingsDir, "settings.json"),
-      JSON.stringify({ sessionDir: "relative-sessions" }),
-      "utf8",
-    );
-    writeJsonl(
-      path.join(sessionsDir, "relative.jsonl"),
-      piSession({
-        id: "relative-session",
-        cwd,
-        entries: [
-          message({
-            role: "user",
-            content: "relative settings",
-            timestamp: "2026-01-01T00:00:01.000Z",
-          }),
-        ],
-      }),
-    );
-
-    const descriptors = await listPiPersistedAgents({
-      cwd,
-      env: { PI_CODING_AGENT_DIR: path.join(root, "agent") },
-      homeDir: root,
-    });
-
-    expect(descriptors.map((descriptor) => descriptor.sessionId)).toEqual(["relative-session"]);
-  });
-
-  test("matches sessions stored with the real cwd when the requested cwd is symlinked", async () => {
-    const root = tempRoot();
-    const realCwd = path.join(root, "real-project");
-    const linkedCwd = path.join(root, "linked-project");
-    mkdirSync(realCwd, { recursive: true });
-    symlinkSync(realCwd, linkedCwd, directorySymlinkType);
-    const persistedCwd = realpathSync(linkedCwd);
-    const sessionsDir = path.join(root, "agent", "sessions");
-    writeJsonl(
-      path.join(sessionsDir, "symlinked.jsonl"),
-      piSession({
-        id: "symlinked-session",
-        cwd: persistedCwd,
-        entries: [
-          message({
-            role: "user",
-            content: "through symlink",
-            timestamp: "2026-01-01T00:00:01.000Z",
-          }),
-        ],
-      }),
-    );
-
-    const descriptors = await listPiPersistedAgents({
-      cwd: linkedCwd,
-      env: { PI_CODING_AGENT_DIR: path.join(root, "agent") },
-      homeDir: root,
-    });
-
-    expect(descriptors.map((descriptor) => descriptor.sessionId)).toEqual(["symlinked-session"]);
-  });
-
-  test("filters by cwd, sorts by activity, and ignores invalid session files", async () => {
-    const root = tempRoot();
-    const cwd = path.join(root, "project");
-    const otherCwd = path.join(root, "other");
-    const sessionsDir = path.join(root, "agent", "sessions");
-    writeJsonl(
-      path.join(sessionsDir, "older.jsonl"),
-      piSession({
-        id: "older",
-        cwd,
-        entries: [
-          message({
-            role: "user",
-            content: "older",
-            timestamp: "2026-01-01T00:00:01.000Z",
-          }),
-        ],
-      }),
-    );
-    writeJsonl(
-      path.join(sessionsDir, "newer.jsonl"),
-      piSession({
-        id: "newer",
-        cwd,
-        entries: [
-          message({
-            role: "user",
-            content: "newer",
-            timestamp: "2026-01-01T00:00:02.000Z",
-          }),
-        ],
-      }),
-    );
-    writeJsonl(
-      path.join(sessionsDir, "outside.jsonl"),
-      piSession({
-        id: "outside",
-        cwd: otherCwd,
-        entries: [
-          message({
-            role: "user",
-            content: "outside",
-            timestamp: "2026-01-01T00:00:03.000Z",
-          }),
-        ],
-      }),
-    );
-    writeFileSync(path.join(sessionsDir, "broken.jsonl"), '{"type":"nope"}\n', "utf8");
-
-    const descriptors = await listPiPersistedAgents({
-      cwd,
-      limit: 1,
-      env: { PI_CODING_AGENT_DIR: path.join(root, "agent") },
-      homeDir: root,
-    });
-
-    expect(descriptors.map((descriptor) => descriptor.sessionId)).toEqual(["newer"]);
+  expect(importConfig).toEqual({
+    model: "openrouter/google/gemini-2.5-pro",
+    thinkingOptionId: "low",
   });
 });

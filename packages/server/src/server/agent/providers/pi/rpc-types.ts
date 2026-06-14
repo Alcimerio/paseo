@@ -31,8 +31,16 @@ export type PiAgentMessage =
       content: string | Array<PiTextContent | PiImageContent>;
     }
   | {
+      role: "custom";
+      content: string | Array<PiTextContent | PiImageContent>;
+    }
+  | {
       role: "assistant";
       content: PiAssistantContent[];
+      provider?: string;
+      model?: string;
+      responseId?: string;
+      responseModel?: string;
       errorMessage?: string | null;
       stopReason?: string;
     }
@@ -71,6 +79,7 @@ export interface PiSessionState {
   thinkingLevel: PiThinkingLevel;
   isStreaming: boolean;
   isCompacting: boolean;
+  autoCompactionEnabled?: boolean;
   sessionFile?: string;
   sessionId: string;
   sessionName?: string;
@@ -103,6 +112,8 @@ export interface PiRpcSlashCommand {
 
 export type PiRpcCommand =
   | { id?: string; type: "prompt"; message: string; images?: PiImageContent[] }
+  | { id?: string; type: "compact"; customInstructions?: string }
+  | { id?: string; type: "set_auto_compaction"; enabled: boolean }
   | { id?: string; type: "abort" }
   | { id?: string; type: "get_state" }
   | { id?: string; type: "get_messages" }
@@ -129,6 +140,8 @@ export type PiAssistantMessageEvent =
 export type PiAgentSessionEvent =
   | { type: "agent_start" }
   | { type: "turn_start" }
+  | { type: "message_start"; message: PiAgentMessage }
+  | { type: "message_end"; message: PiAgentMessage }
   | {
       type: "message_update";
       message: PiAgentMessage;

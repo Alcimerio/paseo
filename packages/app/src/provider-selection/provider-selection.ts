@@ -3,19 +3,19 @@ import type {
   AgentModelDefinition,
   AgentProvider,
   ProviderSnapshotEntry,
-} from "@server/server/agent/agent-sdk-types";
-import type { AgentProviderDefinition } from "@server/server/agent/provider-manifest";
+} from "@getpaseo/protocol/agent-types";
+import type { AgentProviderDefinition } from "@getpaseo/protocol/provider-manifest";
 import type { DraftCommandConfig } from "@/hooks/use-agent-commands-query";
 import { buildFavoriteModelKey, type FavoriteModelRow } from "@/hooks/use-form-preferences";
+import { i18n } from "@/i18n/i18next";
 import { compareMatchScores, scoreTextFields } from "@/utils/score-match";
 
 export type ProviderSelectionModelRow = FavoriteModelRow & { isDefault?: boolean };
 
 export type ProviderModelSelection =
   | { kind: "models"; rows: ProviderSelectionModelRow[] }
-  | { kind: "providerDefault"; label: string }
   | { kind: "loading" }
-  | { kind: "unavailable"; reason: string };
+  | { kind: "error"; message: string };
 
 export interface ProviderSelectorProvider {
   id: string;
@@ -48,9 +48,24 @@ function buildModelRows(
     providerLabel,
     modelId: model.id,
     modelLabel: model.label,
-    description: model.description,
+    description: model.description ?? model.id,
     isDefault: model.isDefault,
   }));
+}
+
+function buildSyntheticDefaultRow(
+  provider: string,
+  providerLabel: string,
+): ProviderSelectionModelRow {
+  return {
+    favoriteKey: buildFavoriteModelKey({ provider, modelId: "" }),
+    provider,
+    providerLabel,
+    modelId: "",
+    modelLabel: i18n.t("providerSelection.defaultModel"),
+    description: undefined,
+    isDefault: true,
+  };
 }
 
 function buildModelSelection(
@@ -62,13 +77,32 @@ function buildModelSelection(
     return { kind: "loading" };
   }
   if (models.length === 0) {
-    return { kind: "providerDefault", label: "Default" };
+    return { kind: "models", rows: [buildSyntheticDefaultRow(provider, providerLabel)] };
   }
   return { kind: "models", rows: buildModelRows(provider, providerLabel, models) };
 }
 
-function isSelectableProvider(entry: ProviderSnapshotEntry): boolean {
-  return entry.enabled && entry.status === "ready";
+function buildEntryModelSelection(
+  entry: ProviderSnapshotEntry,
+  label: string,
+): ProviderModelSelection {
+  if ((entry.models?.length ?? 0) > 0) {
+    return buildModelSelection(entry.provider, label, entry.models ?? null);
+  }
+  if (entry.status === "ready") {
+    return buildModelSelection(entry.provider, label, entry.models ?? null);
+  }
+  if (entry.status === "loading") {
+    return { kind: "loading" };
+  }
+  return {
+    kind: "error",
+    message:
+      entry.error ??
+      (entry.status === "unavailable"
+        ? i18n.t("providerSelection.unavailable")
+        : i18n.t("providerSelection.unknownError")),
+  };
 }
 
 export function buildProviderSelectorProviders(input: {
@@ -91,14 +125,16 @@ export function buildProviderSelectorProviders(input: {
 export function buildSelectableProviderSelectorProviders(
   entries: ProviderSnapshotEntry[] | undefined,
 ): ProviderSelectorProvider[] {
-  return (entries ?? []).filter(isSelectableProvider).map((entry) => {
-    const label = entry.label ?? entry.provider;
-    return {
-      id: entry.provider,
-      label,
-      modelSelection: buildModelSelection(entry.provider, label, entry.models ?? []),
-    };
-  });
+  return (entries ?? [])
+    .filter((entry) => entry.enabled)
+    .map((entry) => {
+      const label = entry.label ?? entry.provider;
+      return {
+        id: entry.provider,
+        label,
+        modelSelection: buildEntryModelSelection(entry, label),
+      };
+    });
 }
 
 export function getProviderModelRows(
@@ -113,10 +149,6 @@ export function getAllProviderModelRows(
   return providers.flatMap(getProviderModelRows);
 }
 
-export function getProviderDefaultLabel(provider: ProviderSelectorProvider): string | null {
-  return provider.modelSelection.kind === "providerDefault" ? provider.modelSelection.label : null;
-}
-
 export function resolveSelectedModelLabel(input: {
   providers: ProviderSelectorProvider[];
   selectedProvider: string;
@@ -125,27 +157,23 @@ export function resolveSelectedModelLabel(input: {
 }): string {
   const selectedProvider = input.selectedProvider.trim();
   if (!selectedProvider) {
-    return "Select model";
+    return i18n.t("providerSelection.selectModel");
   }
 
   const provider = input.providers.find((entry) => entry.id === selectedProvider);
-  if (!input.selectedModel) {
-    if (provider?.modelSelection.kind === "providerDefault") {
-      return provider.modelSelection.label;
-    }
-    if (provider?.modelSelection.kind === "loading") {
-      return "Loading...";
-    }
-    return input.isLoading ? "Loading..." : "Select model";
-  }
-
   if (!provider) {
-    return input.isLoading ? "Loading..." : "Select model";
+    return input.isLoading
+      ? i18n.t("providerSelection.loading")
+      : i18n.t("providerSelection.selectModel");
+  }
+  if (provider.modelSelection.kind === "loading") {
+    return i18n.t("providerSelection.loading");
+  }
+  if (provider.modelSelection.kind === "error") {
+    return i18n.t("providerSelection.error");
   }
   if (provider.modelSelection.kind !== "models") {
-    return provider.modelSelection.kind === "providerDefault"
-      ? provider.modelSelection.label
-      : "Select model";
+    return i18n.t("providerSelection.selectModel");
   }
 
   const model = provider.modelSelection.rows.find((entry) => entry.modelId === input.selectedModel);
@@ -154,7 +182,7 @@ export function resolveSelectedModelLabel(input: {
     model?.modelLabel ??
     defaultModel?.modelLabel ??
     provider.modelSelection.rows[0]?.modelLabel ??
-    "Select model"
+    i18n.t("providerSelection.selectModel")
   );
 }
 
@@ -259,26 +287,26 @@ export function resolveSubmissionReadiness(input: {
   hasClient: boolean;
 }): ProviderSelectionReadiness {
   if (!input.allowsEmptyAutoSubmit && !input.text.trim()) {
-    return { ok: false, reason: "Initial prompt is required" };
+    return { ok: false, reason: i18n.t("providerSelection.readiness.initialPromptRequired") };
   }
   if (input.providerCount === 0) {
-    return { ok: false, reason: "No available providers on the selected host" };
+    return { ok: false, reason: i18n.t("providerSelection.readiness.noProviders") };
   }
   if (!(input.autoSubmitConfig?.provider ?? input.selection.provider)) {
-    return { ok: false, reason: "Select a model" };
+    return { ok: false, reason: i18n.t("providerSelection.selectModel") };
   }
   if (input.selection.isModelLoading) {
-    return { ok: false, reason: "Model defaults are still loading" };
+    return { ok: false, reason: i18n.t("providerSelection.readiness.modelDefaultsLoading") };
   }
   const hasSelectedModel = Boolean(input.autoSubmitConfig?.model ?? input.selection.modelId);
   if (!hasSelectedModel && input.selection.availableModels.length > 0) {
-    return { ok: false, reason: "No model is available for the selected provider" };
+    return { ok: false, reason: i18n.t("providerSelection.readiness.noModelAvailable") };
   }
   if (!input.workspaceDirectory) {
-    return { ok: false, reason: "Workspace directory not found" };
+    return { ok: false, reason: i18n.t("providerSelection.readiness.workspaceDirectoryNotFound") };
   }
   if (!input.hasClient) {
-    return { ok: false, reason: "Host is not connected" };
+    return { ok: false, reason: i18n.t("providerSelection.readiness.hostDisconnected") };
   }
   return { ok: true };
 }

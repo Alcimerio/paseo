@@ -8,8 +8,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createExternalProcessEnv } from "../server/paseo-env.js";
 import { writePrivateFileAtomicSync } from "../server/private-files.js";
-import type { TerminalCell, TerminalState } from "../shared/messages.js";
-import { TerminalInputModeTracker } from "../shared/terminal-input-mode.js";
+import type { TerminalCell, TerminalState } from "@getpaseo/protocol/messages";
+import { TerminalInputModeTracker } from "@getpaseo/protocol/terminal-input-mode";
 
 const { Terminal } = xterm;
 const require = createRequire(import.meta.url);
@@ -17,6 +17,11 @@ let nodePtySpawnHelperChecked = false;
 const TERMINAL_TITLE_DEBOUNCE_MS = 150;
 const TERMINAL_EXIT_OUTPUT_LINE_LIMIT = 12;
 const TERMINAL_EXIT_OUTPUT_CHAR_LIMIT = 16000;
+const TERMINAL_OSC_COLOR_QUERY_RESPONSES = new Map<number, string>([
+  [10, "rgb:e6e6/e6e6/e6e6"],
+  [11, "rgb:0b0b/0b0b/0b0b"],
+  [12, "rgb:e6e6/e6e6/e6e6"],
+]);
 
 export interface TerminalExitInfo {
   exitCode: number | null;
@@ -31,10 +36,17 @@ export interface TerminalCommandFinishedInfo {
 export interface TerminalStateSnapshot {
   state: TerminalState;
   revision: number;
+  // Input-mode replay preamble at snapshot time. Populated by the terminal
+  // worker so the daemon main loop doesn't have to re-derive it from output.
+  replayPreamble?: string;
 }
 
 export interface TerminalStateSnapshotOptions {
   scrollbackLines?: number;
+  // Include per-row soft-wrap flags (gridWrapped/scrollbackWrapped) so the client
+  // can reflow restored content on resize. Gated on a client capability, so old
+  // clients never receive the extra fields.
+  includeWrapFlags?: boolean;
 }
 
 export interface TerminalSubscribeOptions {
@@ -49,7 +61,7 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: "output"; data: string; revision?: number }
   | { type: "snapshot"; state: TerminalState; revision?: number }
-  | { type: "snapshotReady"; revision?: number }
+  | { type: "snapshotReady"; revision?: number; replayPreamble?: string }
   | { type: "titleChange"; title?: string };
 
 export interface TerminalSession {
@@ -354,6 +366,39 @@ function extractScrollback(
   return scrollback;
 }
 
+// xterm marks a line `isWrapped` when it is a continuation of the PREVIOUS line.
+// The snapshot carries the inverse, tmux-style flag — "this row continues onto the
+// next row" — so the client can rejoin and reflow logical lines. So row y's flag is
+// whether line y+1 is a wrapped continuation.
+function lineContinuesToNext(terminal: TerminalType, absoluteRow: number): boolean {
+  return terminal.buffer.active.getLine(absoluteRow + 1)?.isWrapped === true;
+}
+
+function extractGridWrapped(terminal: TerminalType): boolean[] {
+  const baseY = terminal.buffer.active.baseY;
+  const wrapped: boolean[] = [];
+  for (let row = 0; row < terminal.rows; row++) {
+    wrapped.push(lineContinuesToNext(terminal, baseY + row));
+  }
+  return wrapped;
+}
+
+function extractScrollbackWrapped(
+  terminal: TerminalType,
+  options?: { scrollbackLines?: number },
+): boolean[] {
+  const scrollbackLines = terminal.buffer.active.baseY;
+  const startRow =
+    typeof options?.scrollbackLines === "number"
+      ? Math.max(0, scrollbackLines - options.scrollbackLines)
+      : 0;
+  const wrapped: boolean[] = [];
+  for (let row = startRow; row < scrollbackLines; row++) {
+    wrapped.push(lineContinuesToNext(terminal, row));
+  }
+  return wrapped;
+}
+
 function extractCursorState(terminal: TerminalType): TerminalState["cursor"] {
   const coreService = (terminal as unknown as { _core?: { coreService?: Record<string, unknown> } })
     ._core?.coreService as
@@ -564,7 +609,12 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
   let processExited = false;
   const processExitWaiters = new Set<() => void>();
   let exitInfo: TerminalExitInfo | null = null;
-  let recentOutputText = "";
+  // Recent output is retained as whole chunks plus a running char length so we
+  // avoid reallocating a ~16KB string on every pty chunk. We keep enough whole
+  // chunks that their join always contains at least the last
+  // TERMINAL_EXIT_OUTPUT_CHAR_LIMIT chars; the exact tail is sliced at exit.
+  const recentOutputChunks: string[] = [];
+  let recentOutputLength = 0;
   let title: string | undefined;
   let titleMode: "auto" | "manual" = presetTitle?.trim() ? "manual" : "auto";
   let pendingTitle: string | undefined;
@@ -681,6 +731,15 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
     ptyProcess.write(`\x1b[?${buffer.cursorY + 1};${buffer.cursorX + 1}R`);
     return true;
   });
+  for (const [code, response] of TERMINAL_OSC_COLOR_QUERY_RESPONSES) {
+    terminal.parser.registerOscHandler(code, (data) => {
+      if (data.trim() !== "?") {
+        return false;
+      }
+      ptyProcess.write(`\x1b]${code};${response}\x1b\\`);
+      return true;
+    });
+  }
 
   if (titleMode === "auto") {
     titleChangeSubscription = terminal.onTitleChange((nextTitle) => {
@@ -726,7 +785,10 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
       lastOutputLines:
         lastOutputLines.length > 0
           ? lastOutputLines
-          : extractLastOutputLinesFromText(recentOutputText, TERMINAL_EXIT_OUTPUT_LINE_LIMIT),
+          : extractLastOutputLinesFromText(
+              recentOutputChunks.join("").slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT),
+              TERMINAL_EXIT_OUTPUT_LINE_LIMIT,
+            ),
     };
   }
 
@@ -752,6 +814,8 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
     }
     disposed = true;
     pendingInput = "";
+    recentOutputChunks.length = 0;
+    recentOutputLength = 0;
     inputModeTracker.reset();
     if (inputFlushImmediate) {
       clearImmediate(inputFlushImmediate);
@@ -786,9 +850,23 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
     for (const response of inputModeUpdate.responses) {
       ptyProcess.write(response);
     }
-    recentOutputText = `${recentOutputText}${data}`;
-    if (recentOutputText.length > TERMINAL_EXIT_OUTPUT_CHAR_LIMIT) {
-      recentOutputText = recentOutputText.slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT);
+    recentOutputChunks.push(data);
+    recentOutputLength += data.length;
+    // Drop whole leading chunks while the rest still covers the char limit, so
+    // the retained join always contains at least the last limit chars.
+    while (
+      recentOutputChunks.length > 1 &&
+      recentOutputLength - recentOutputChunks[0].length >= TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
+    ) {
+      recentOutputLength -= recentOutputChunks[0].length;
+      recentOutputChunks.shift();
+    }
+    // We never drop the last chunk, so a single chunk larger than the cap would
+    // grow the buffer unbounded; slice its tail to keep the cap hard.
+    if (recentOutputChunks.length === 1 && recentOutputLength > TERMINAL_EXIT_OUTPUT_CHAR_LIMIT) {
+      const tail = recentOutputChunks[0].slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT);
+      recentOutputChunks[0] = tail;
+      recentOutputLength = tail.length;
     }
     writeOutputToHeadless(data);
   });
@@ -839,6 +917,14 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
       }),
       cursor: extractCursorState(terminal),
       ...(title ? { title } : {}),
+      ...(snapshotOptions?.includeWrapFlags
+        ? {
+            gridWrapped: extractGridWrapped(terminal),
+            scrollbackWrapped: extractScrollbackWrapped(terminal, {
+              scrollbackLines: snapshotOptions?.scrollbackLines,
+            }),
+          }
+        : {}),
     };
   }
 
@@ -934,7 +1020,13 @@ export async function createTerminal(options: CreateTerminalOptions): Promise<Te
       if (!disposed && active && listeners.has(subscriptionListener)) {
         snapshotDelivered = true;
         if (initialSnapshot === "ready") {
-          listener({ type: "snapshotReady", revision: stateRevision });
+          // Carry the input-mode preamble so the snapshot-less "ready" path
+          // (live restore) can replay it without a separate state fetch.
+          listener({
+            type: "snapshotReady",
+            revision: stateRevision,
+            replayPreamble: getReplayPreamble(),
+          });
         } else {
           listener({ type: "snapshot", ...getStateSnapshot() });
         }

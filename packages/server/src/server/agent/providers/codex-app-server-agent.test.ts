@@ -15,12 +15,20 @@ import type {
   AgentStreamEvent,
 } from "../agent-sdk-types.js";
 import {
-  __codexAppServerInternals,
+  buildCodexAppServerEnv,
   CodexAppServerAgentClient,
+  CodexAppServerAgentSession,
   codexAppServerTurnInputFromPrompt,
+  listCodexSkills,
+  mapCodexPatchNotificationToToolCall,
+  mapCodexPlanToToolCall,
+  normalizeCodexOutputSchema,
+  toAgentUsage,
 } from "./codex-app-server-agent.js";
+import { CodexAppServerClient } from "./codex/app-server-transport.js";
 import {
   createFakeCodexAppServer,
+  type FakeCodexAppServer,
   waitForNextPermission,
 } from "./codex/test-utils/fake-app-server.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
@@ -76,7 +84,7 @@ function createSession(
   configOverrides: Partial<AgentSessionConfig> = {},
   options: { goalsEnabled?: boolean; autoReviewEnabled?: boolean } = {},
 ): CodexTestSession {
-  const session = new __codexAppServerInternals.CodexAppServerAgentSession(
+  const session = new CodexAppServerAgentSession(
     createConfig(configOverrides),
     null,
     createTestLogger(),
@@ -104,6 +112,25 @@ function markdownImageSource(markdown: string): string {
     throw new Error(`Expected markdown image, got: ${markdown}`);
   }
   return match[1].replace(/\\\)/g, ")");
+}
+
+function emitCodexUserMessage(
+  appServer: FakeCodexAppServer,
+  input: { id: string; text: string; threadId?: string },
+): void {
+  appServer.child.stdout.write(
+    `${JSON.stringify({
+      method: "item/started",
+      params: {
+        threadId: input.threadId ?? "thread-1",
+        item: {
+          type: "userMessage",
+          id: input.id,
+          content: [{ type: "text", text: input.text }],
+        },
+      },
+    })}\n`,
+  );
 }
 
 type CapturedFakeCodexRecord = Record<string, unknown>;
@@ -380,7 +407,7 @@ describe("Codex app-server provider", () => {
       },
     };
 
-    const session = new __codexAppServerInternals.CodexAppServerAgentSession(
+    const session = new CodexAppServerAgentSession(
       createConfig({ thinkingOptionId: "medium" }),
       null,
       createTestLogger(),
@@ -411,7 +438,7 @@ describe("Codex app-server provider", () => {
       },
     };
 
-    const session = new __codexAppServerInternals.CodexAppServerAgentSession(
+    const session = new CodexAppServerAgentSession(
       createConfig({ thinkingOptionId: "medium" }),
       null,
       createTestLogger(),
@@ -437,7 +464,7 @@ describe("Codex app-server provider", () => {
     child.exitCode = null;
     child.signalCode = null;
     child.kill = vi.fn(() => true) as ChildProcessWithoutNullStreams["kill"];
-    const client = new __codexAppServerInternals.CodexAppServerClient(child, createTestLogger());
+    const client = new CodexAppServerClient(child, createTestLogger());
 
     try {
       const disposePromise = client.dispose();
@@ -459,7 +486,7 @@ describe("Codex app-server provider", () => {
       "collaborationMode/list": () => ({ data: [] }),
       "skills/list": () => ({ data: [] }),
     });
-    const session = new __codexAppServerInternals.CodexAppServerAgentSession(
+    const session = new CodexAppServerAgentSession(
       createConfig({ cwd: "/workspace/project" }),
       null,
       createTestLogger(),
@@ -502,6 +529,63 @@ describe("Codex app-server provider", () => {
 
     await expect(appServer.waitForCommandApprovalDecision("exec-approval-1")).resolves.toEqual({
       decision: "accept",
+    });
+    appServer.assertNoErrors();
+    await session.close();
+  });
+
+  test("initializes Codex app-server without making Paseo the request originator", async () => {
+    let initializeParams: unknown;
+    const appServer = createFakeCodexAppServer({
+      initialize: (params) => {
+        initializeParams = params;
+        return {};
+      },
+      "collaborationMode/list": () => ({ data: [] }),
+      "skills/list": () => ({ data: [] }),
+    });
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+
+    await session.connect();
+
+    expect(initializeParams).toEqual({
+      clientInfo: {
+        name: "codex_app_server_daemon",
+        title: "Codex App Server Daemon",
+        version: "0.0.0",
+      },
+      capabilities: { experimentalApi: true },
+    });
+    appServer.assertNoErrors();
+    await session.close();
+  });
+
+  test("rewinds the conversation to a freshly emitted Codex user message id", async () => {
+    const appServer = createFakeCodexAppServer();
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+
+    await session.startTurn("remember first");
+    emitCodexUserMessage(appServer, { id: "codex-first", text: "remember first" });
+    appServer.completeTurn();
+    await session.startTurn("remember second");
+    emitCodexUserMessage(appServer, { id: "codex-second", text: "remember second" });
+    appServer.completeTurn();
+
+    await session.revertConversation({ messageId: "codex-first" });
+
+    expect(appServer.recordedRollbacks).toEqual([{ threadId: "forked-thread", numTurns: 2 }]);
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      sessionId: "forked-thread",
     });
     appServer.assertNoErrors();
     await session.close();
@@ -557,7 +641,7 @@ describe("Codex app-server provider", () => {
       },
       "thread/resume": () => {
         threadRequests.push("thread/resume");
-        return Promise.reject(new Error("no rollout found for thread id archived-thread-id"));
+        return Promise.reject(new Error("no tool-call found for thread id archived-thread-id"));
       },
       "thread/start": () => {
         threadRequests.push("thread/start");
@@ -604,7 +688,7 @@ describe("Codex app-server provider", () => {
           (error) => {
             expect(error).toBeInstanceOf(Error);
             expect((error as Error).message).toContain(
-              "no rollout found for thread id archived-thread-id",
+              "no tool-call found for thread id archived-thread-id",
             );
             return "rejected" as const;
           },
@@ -637,12 +721,11 @@ describe("Codex app-server provider", () => {
     };
 
     try {
-      await expect(
-        __codexAppServerInternals.listCodexSkills(cwd, workspaceGitService),
-      ).resolves.toContainEqual({
+      await expect(listCodexSkills(cwd, workspaceGitService)).resolves.toContainEqual({
         name: "shipper",
         description: "Ship changes carefully.",
         argumentHint: "",
+        kind: "skill",
       });
       expect(workspaceGitService.resolveRepoRoot).toHaveBeenCalledWith(cwd);
     } finally {
@@ -654,7 +737,7 @@ describe("Codex app-server provider", () => {
 
   test("extracts context window usage from snake_case token payloads", () => {
     expect(
-      __codexAppServerInternals.toAgentUsage({
+      toAgentUsage({
         model_context_window: 200000,
         last: {
           total_tokens: 50000,
@@ -674,7 +757,7 @@ describe("Codex app-server provider", () => {
 
   test("extracts context window usage from camelCase token payloads", () => {
     expect(
-      __codexAppServerInternals.toAgentUsage({
+      toAgentUsage({
         modelContextWindow: 200000,
         last: {
           totalTokens: 50000,
@@ -694,7 +777,7 @@ describe("Codex app-server provider", () => {
 
   test("keeps existing usage behavior when context window fields are missing", () => {
     expect(
-      __codexAppServerInternals.toAgentUsage({
+      toAgentUsage({
         last: {
           inputTokens: 30000,
           cachedInputTokens: 5000,
@@ -710,7 +793,7 @@ describe("Codex app-server provider", () => {
 
   test("excludes invalid context window values", () => {
     expect(
-      __codexAppServerInternals.toAgentUsage({
+      toAgentUsage({
         model_context_window: Number.NaN,
         modelContextWindow: "200000",
         last: {
@@ -748,7 +831,7 @@ describe("Codex app-server provider", () => {
       required: ["overall"],
     };
 
-    const normalized = __codexAppServerInternals.normalizeCodexOutputSchema(input);
+    const normalized = normalizeCodexOutputSchema(input);
 
     expect(normalized).toEqual({
       type: "object",
@@ -901,6 +984,7 @@ describe("Codex app-server provider", () => {
         name: "paseo",
         description: "Shared orchestration skill.",
         argumentHint: "",
+        kind: "skill",
       },
     ]);
   });
@@ -1013,7 +1097,7 @@ describe("Codex app-server provider", () => {
   });
 
   test("maps patch notifications with array-style changes and alias diff keys", () => {
-    const item = __codexAppServerInternals.mapCodexPatchNotificationToToolCall({
+    const item = mapCodexPatchNotificationToToolCall({
       callId: "patch-array-alias",
       changes: [
         {
@@ -1036,7 +1120,7 @@ describe("Codex app-server provider", () => {
   });
 
   test("maps Codex plan markdown to a synthetic plan tool call", () => {
-    const item = __codexAppServerInternals.mapCodexPlanToToolCall({
+    const item = mapCodexPlanToToolCall({
       callId: "plan-turn-1",
       text: "### Login Screen\n- Build layout\n- Add validation",
     });
@@ -1055,7 +1139,7 @@ describe("Codex app-server provider", () => {
   });
 
   test("maps patch notifications with object-style single change payloads", () => {
-    const item = __codexAppServerInternals.mapCodexPatchNotificationToToolCall({
+    const item = mapCodexPatchNotificationToToolCall({
       callId: "patch-object-single",
       changes: {
         path: "/tmp/repo/src/object-single.ts",
@@ -1076,7 +1160,7 @@ describe("Codex app-server provider", () => {
   });
 
   test("maps patch notifications with file_path aliases in array-style changes", () => {
-    const item = __codexAppServerInternals.mapCodexPatchNotificationToToolCall({
+    const item = mapCodexPatchNotificationToToolCall({
       callId: "patch-array-file-path",
       changes: [
         {
@@ -1105,7 +1189,7 @@ describe("Codex app-server provider", () => {
         PASEO_TEST_FLAG: "codex-launch-value",
       },
     };
-    const env = __codexAppServerInternals.buildCodexAppServerEnv(
+    const env = buildCodexAppServerEnv(
       {
         env: {
           PASEO_AGENT_ID: "runtime-value",
@@ -1499,6 +1583,7 @@ describe("Codex app-server provider", () => {
         item: {
           type: "user_message",
           text: "Check OpenCode timestamps.",
+          messageId: "user-history",
         },
       },
       {
@@ -1568,6 +1653,40 @@ describe("Codex app-server provider", () => {
           type: "assistant_message",
           text: "The tests are green.",
           messageId: "after-tool-message",
+        },
+      },
+    ]);
+  });
+
+  test("captures live Codex user message ids from item events", () => {
+    const session = createSession();
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+
+    const userMessageItem = {
+      type: "userMessage",
+      id: "codex-user-live-1",
+      content: [{ type: "text", text: "Use the native Codex id." }],
+    };
+
+    asInternals(session).handleNotification("item/started", {
+      threadId: "test-thread",
+      item: userMessageItem,
+    });
+    asInternals(session).handleNotification("item/completed", {
+      threadId: "test-thread",
+      item: userMessageItem,
+    });
+
+    expect(events).toEqual([
+      {
+        type: "timeline",
+        provider: "codex",
+        turnId: "test-turn",
+        item: {
+          type: "user_message",
+          text: "Use the native Codex id.",
+          messageId: "codex-user-live-1",
         },
       },
     ]);
@@ -1694,7 +1813,7 @@ describe("Codex app-server provider", () => {
           return { data: [] };
         }
         if (method === "thread/resume") {
-          throw new Error("no rollout found for thread id archived-thread-id");
+          throw new Error("no tool-call found for thread id archived-thread-id");
         }
         if (method === "thread/start") {
           return { thread: { id: "replacement-empty-thread-id" } };
@@ -1704,7 +1823,7 @@ describe("Codex app-server provider", () => {
     };
 
     await expect(asInternals(session).ensureThreadLoaded()).rejects.toThrow(
-      "no rollout found for thread id archived-thread-id",
+      "no tool-call found for thread id archived-thread-id",
     );
 
     expect(session.currentThreadId).toBe("archived-thread-id");
@@ -1773,6 +1892,7 @@ describe("Codex app-server provider", () => {
       name: "compact",
       description: "Summarize conversation to prevent hitting the context limit",
       argumentHint: "",
+      kind: "command",
     });
 
     const handler = session.tryHandleOutOfBand?.("/compact");
@@ -2551,13 +2671,14 @@ describe("Codex app-server provider", () => {
   });
 });
 
-describe("Codex persisted sessions", () => {
-  test("listPersistedAgents returns only sessions whose cwd matches the requested cwd", async () => {
+describe("Codex importable sessions", () => {
+  test("listImportableSessions uses thread list metadata without hydrating thread history", async () => {
     const allThreads = [
       {
         id: "thread-a1",
         cwd: "/workspace/project-a",
         preview: "First A session",
+        name: "Named first A session",
         createdAt: 1000,
         updatedAt: 2000,
       },
@@ -2576,11 +2697,12 @@ describe("Codex persisted sessions", () => {
         updatedAt: 4000,
       },
     ];
+    const calls: Array<{ method: string; params?: unknown }> = [];
 
     const fakeClient = {
-      request: async (method: string) => {
+      request: async (method: string, params?: unknown) => {
+        calls.push({ method, params });
         if (method === "thread/list") return { data: allThreads };
-        if (method === "thread/read") return { thread: { turns: [] } };
         return {};
       },
       notify: () => {},
@@ -2603,9 +2725,34 @@ describe("Codex persisted sessions", () => {
       return child;
     };
 
-    const descriptors = await provider.listPersistedAgents({ cwd: "/workspace/project-a" });
+    const sessions = await provider.listImportableSessions({ cwd: "/workspace/project-a" });
 
-    expect(descriptors.map((d) => d.sessionId).sort()).toEqual(["thread-a1", "thread-a2"]);
-    expect(descriptors.every((d) => d.cwd === "/workspace/project-a")).toBe(true);
+    expect(sessions.map((session) => session.providerHandleId).sort()).toEqual([
+      "thread-a1",
+      "thread-a2",
+    ]);
+    expect(sessions.every((session) => session.cwd === "/workspace/project-a")).toBe(true);
+    expect(sessions[0]).toEqual(
+      expect.objectContaining({
+        providerHandleId: "thread-a1",
+        title: "Named first A session",
+        firstPromptPreview: "First A session",
+        lastPromptPreview: "First A session",
+      }),
+    );
+    expect(calls).toEqual([
+      {
+        method: "initialize",
+        params: {
+          clientInfo: {
+            name: "codex_app_server_daemon",
+            title: "Codex App Server Daemon",
+            version: "0.0.0",
+          },
+          capabilities: { experimentalApi: true },
+        },
+      },
+      { method: "thread/list", params: { limit: 50, cwd: "/workspace/project-a" } },
+    ]);
   });
 });

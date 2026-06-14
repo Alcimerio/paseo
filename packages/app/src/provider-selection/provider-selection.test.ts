@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type {
-  AgentModelDefinition,
-  ProviderSnapshotEntry,
-} from "@server/server/agent/agent-sdk-types";
-import type { AgentProviderDefinition } from "@server/server/agent/provider-manifest";
+import type { AgentModelDefinition, ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
+import type { AgentProviderDefinition } from "@getpaseo/protocol/provider-manifest";
+import { i18n } from "@/i18n/i18next";
 import {
   buildProviderSelectorProviders,
   buildSelectableProviderSelectorProviders,
@@ -59,7 +57,7 @@ describe("combined model selector data", () => {
               providerLabel: "Codex",
               modelId: "gpt-5.4",
               modelLabel: "GPT-5.4",
-              description: undefined,
+              description: "gpt-5.4",
               isDefault: undefined,
             },
           ],
@@ -68,20 +66,33 @@ describe("combined model selector data", () => {
     ]);
   });
 
-  it("represents ready enabled providers without explicit models as provider-default selection", () => {
+  it("synthesizes a default model row for ready enabled providers without explicit models", () => {
     expect(
       buildSelectableProviderSelectorProviders([
         snapshotEntry({
-          provider: "deepseek-tui",
-          label: "DeepSeek TUI",
+          provider: "codewhale",
+          label: "CodeWhale",
           models: [],
         }),
       ]),
     ).toEqual([
       {
-        id: "deepseek-tui",
-        label: "DeepSeek TUI",
-        modelSelection: { kind: "providerDefault", label: "Default" },
+        id: "codewhale",
+        label: "CodeWhale",
+        modelSelection: {
+          kind: "models",
+          rows: [
+            {
+              favoriteKey: "codewhale:",
+              provider: "codewhale",
+              providerLabel: "CodeWhale",
+              modelId: "",
+              modelLabel: "Default",
+              description: undefined,
+              isDefault: true,
+            },
+          ],
+        },
       },
     ]);
   });
@@ -90,8 +101,8 @@ describe("combined model selector data", () => {
     expect(
       buildSelectableProviderSelectorProviders([
         snapshotEntry({
-          provider: "deepseek-tui",
-          label: "DeepSeek TUI",
+          provider: "codewhale",
+          label: "CodeWhale",
           enabled: false,
           models: [],
         }),
@@ -99,14 +110,39 @@ describe("combined model selector data", () => {
     ).toEqual([]);
   });
 
-  it("excludes providers that are not ready", () => {
+  it("surfaces non-ready providers with their state-specific selection", () => {
     expect(
       buildSelectableProviderSelectorProviders([
         snapshotEntry({ provider: "loading-provider", status: "loading", models: [] }),
-        snapshotEntry({ provider: "error-provider", status: "error", models: [] }),
-        snapshotEntry({ provider: "unavailable-provider", status: "unavailable", models: [] }),
+        snapshotEntry({
+          provider: "error-provider",
+          status: "error",
+          error: "boom",
+          models: [],
+        }),
+        snapshotEntry({
+          provider: "unavailable-provider",
+          status: "unavailable",
+          models: [],
+        }),
       ]),
-    ).toEqual([]);
+    ).toEqual([
+      {
+        id: "loading-provider",
+        label: "loading-provider",
+        modelSelection: { kind: "loading" },
+      },
+      {
+        id: "error-provider",
+        label: "error-provider",
+        modelSelection: { kind: "error", message: "boom" },
+      },
+      {
+        id: "unavailable-provider",
+        label: "unavailable-provider",
+        modelSelection: { kind: "error", message: "Unavailable" },
+      },
+    ]);
   });
 
   it("builds selector providers from an already-curated provider list", () => {
@@ -200,8 +236,8 @@ describe("combined model selector data", () => {
         models: [codexModel],
       }),
       snapshotEntry({
-        provider: "deepseek-tui",
-        label: "DeepSeek TUI",
+        provider: "codewhale",
+        label: "CodeWhale",
         models: [],
       }),
     ]);
@@ -217,11 +253,32 @@ describe("combined model selector data", () => {
     expect(
       resolveSelectedModelLabel({
         providers,
-        selectedProvider: "deepseek-tui",
+        selectedProvider: "codewhale",
         selectedModel: "",
         isLoading: false,
       }),
     ).toBe("Default");
+  });
+
+  it("keeps provider snapshot errors visible in the selected trigger label", () => {
+    const providers = buildSelectableProviderSelectorProviders([
+      snapshotEntry({
+        provider: "opencode",
+        label: "OpenCode",
+        status: "error",
+        error: "OpenCode app.agents timed out after 10s",
+        models: [],
+      }),
+    ]);
+
+    expect(
+      resolveSelectedModelLabel({
+        providers,
+        selectedProvider: "opencode",
+        selectedModel: "",
+        isLoading: false,
+      }),
+    ).toBe("Error");
   });
 
   it("returns observable submission readiness reasons", () => {
@@ -251,7 +308,7 @@ describe("combined model selector data", () => {
         allowsEmptyAutoSubmit: false,
         providerCount: 1,
         selection: {
-          provider: "deepseek-tui",
+          provider: "codewhale",
           modelId: "",
           availableModels: [],
           isModelLoading: false,
@@ -262,4 +319,54 @@ describe("combined model selector data", () => {
       }),
     ).toEqual({ ok: true });
   });
+
+  it("uses the active app language for utility labels", async () => {
+    await i18n.changeLanguage("zh-CN");
+    try {
+      const providers = buildSelectableProviderSelectorProviders([
+        snapshotEntry({
+          provider: "deepseek-tui",
+          label: "DeepSeek TUI",
+          models: [],
+        }),
+        snapshotEntry({
+          provider: "unavailable-provider",
+          status: "unavailable",
+          models: [],
+        }),
+      ]);
+
+      expect(getAllModelLabels(providers)).toContain("默认");
+      expect(providers[1]?.modelSelection).toEqual({
+        kind: "error",
+        message: "不可用",
+      });
+      expect(
+        resolveSubmissionReadiness({
+          text: "",
+          allowsEmptyAutoSubmit: false,
+          providerCount: 1,
+          selection: {
+            provider: "codex",
+            modelId: "gpt-5.4",
+            availableModels: [codexModel],
+            isModelLoading: false,
+          },
+          autoSubmitConfig: null,
+          workspaceDirectory: "/repo",
+          hasClient: true,
+        }),
+      ).toEqual({ ok: false, reason: "初始 prompt 必填" });
+    } finally {
+      await i18n.changeLanguage("en");
+    }
+  });
 });
+
+function getAllModelLabels(providers: ReturnType<typeof buildSelectableProviderSelectorProviders>) {
+  return providers.flatMap((provider) =>
+    provider.modelSelection.kind === "models"
+      ? provider.modelSelection.rows.map((row) => row.modelLabel)
+      : [],
+  );
+}
