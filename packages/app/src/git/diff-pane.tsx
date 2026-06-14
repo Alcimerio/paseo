@@ -927,7 +927,9 @@ const DiffFileHeader = memo(function DiffFileHeader({
     () => [styles.fileSectionHeaderContainer, isExpanded && styles.fileSectionHeaderExpanded],
     [isExpanded],
   );
-  const showOpenFileButton = Boolean(onOpenFile) && (isHovered || isNative || isCompact);
+  const shouldRenderOpenFileButton = Boolean(onOpenFile) && !file.isDeleted;
+  const isOpenFileButtonVisible =
+    shouldRenderOpenFileButton && (isHovered || isNative || isCompact);
 
   return (
     <View
@@ -957,10 +959,10 @@ const DiffFileHeader = memo(function DiffFileHeader({
                   ? ` ${file.path.slice(0, file.path.lastIndexOf("/"))}`
                   : ""}
               </Text>
-              {onOpenFile && file.isNew ? (
+              {shouldRenderOpenFileButton && file.isNew ? (
                 <DiffFileOpenButton
                   path={file.path}
-                  visible={showOpenFileButton}
+                  visible={isOpenFileButtonVisible}
                   onPressIn={handleOpenFilePressIn}
                   onPress={handleOpenFilePress}
                   testID={testID ? `${testID}-open-file` : undefined}
@@ -978,10 +980,10 @@ const DiffFileHeader = memo(function DiffFileHeader({
               )}
             </View>
             <View style={styles.fileHeaderRight}>
-              {onOpenFile && !file.isNew ? (
+              {shouldRenderOpenFileButton && !file.isNew ? (
                 <DiffFileOpenButton
                   path={file.path}
-                  visible={showOpenFileButton}
+                  visible={isOpenFileButtonVisible}
                   onPressIn={handleOpenFilePressIn}
                   onPress={handleOpenFilePress}
                   testID={testID ? `${testID}-open-file` : undefined}
